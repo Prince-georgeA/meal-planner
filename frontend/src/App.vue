@@ -22,18 +22,33 @@
       <!-- Header -->
       <AppHeader
         @add-recipe="showAddRecipe = true"
-        @go-home="goHome"
+        @go-home="goList"
         @manage-stores="showStores = true"
         @open-settings="showSettings = true"
         :in-week="currentView === 'week'"
         :week-label="activeWeek?.label"
       />
 
+      <!-- Tabs -->
+      <nav class="tab-bar" aria-label="Sections">
+        <button class="tab" :class="{ active: currentView === 'list' }" @click="goList">
+          🛒 Shopping list
+          <span v-if="store.shoppingList.length" class="tab-count">{{ store.shoppingList.length }}</span>
+        </button>
+        <button class="tab" :class="{ active: currentView !== 'list' }" @click="goHome">
+          🗓 Meals &amp; recipes
+        </button>
+      </nav>
+
       <!-- Views -->
       <main class="main-content">
         <Transition name="view" mode="out-in">
+          <ShoppingListView
+            v-if="currentView === 'list'"
+            key="list"
+          />
           <HomeView
-            v-if="currentView === 'home'"
+            v-else-if="currentView === 'home'"
             key="home"
             @open-week="openWeek"
             @add-recipe="showAddRecipe = true"
@@ -44,6 +59,7 @@
             :week="activeWeek"
             @back="goHome"
             @add-food="handleAddFoodRequest"
+            @open-list="goList"
           />
         </Transition>
       </main>
@@ -79,6 +95,7 @@ import {
 import ConnectView      from './components/ConnectView.vue'
 import AppHeader        from './components/AppHeader.vue'
 import HomeView         from './components/HomeView.vue'
+import ShoppingListView from './components/ShoppingListView.vue'
 import WeekDetailView   from './components/WeekDetailView.vue'
 import AddRecipeModal   from './components/AddRecipeModal.vue'
 import AddFoodModal     from './components/AddFoodModal.vue'
@@ -89,7 +106,7 @@ import ToastNotification from './components/ToastNotification.vue'
 const store = useMealStore()
 
 const isConnected   = ref(false)
-const currentView   = ref('home')
+const currentView   = ref('list')   // 'list' | 'home' (meals) | 'week'
 const activeWeekId  = ref(null)
 const showAddRecipe = ref(false)
 const showStores    = ref(false)
@@ -139,8 +156,13 @@ function handleDisconnect() {
 function openWeek(weekId) {
   activeWeekId.value = weekId
   currentView.value  = 'week'
-  store.checkAutoClear(weekId)
   window.scrollTo({ top: 0, behavior: 'smooth' })
+}
+
+function goList() {
+  currentView.value = 'list'
+  activeWeekId.value = null
+  window.scrollTo({ top: 0 })
 }
 
 function goHome() {
@@ -173,17 +195,54 @@ function handleAddFoodRequest({ weekId, category }) {
 .main-content { position:relative; z-index:1; min-height:calc(100vh - 68px); }
 
 /* ── Sync bar ── */
+/* ── Tabs ── */
+.tab-bar {
+  position: sticky;
+  top: calc(68px + env(safe-area-inset-top, 0px));
+  z-index: 90;
+  display: flex;
+  justify-content: center;
+  gap: 6px;
+  padding: 8px 12px;
+  background: var(--cream);
+  border-bottom: 1px solid var(--parchment);
+}
+.tab {
+  flex: 0 1 220px;
+  border: 1px solid var(--parchment-dark);
+  background: #fff;
+  color: var(--brown-mid);
+  border-radius: 20px;
+  padding: 8px 14px;
+  font-family: var(--font-body);
+  font-size: 14px;
+  font-weight: 500;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+}
+.tab.active { background: var(--charcoal); color: #fff; border-color: var(--charcoal); }
+.tab-count {
+  background: var(--terracotta);
+  color: #fff;
+  border-radius: 10px;
+  font-size: 11px;
+  padding: 1px 7px;
+}
+
 .sync-bar {
-  position:fixed; top:68px; left:50%; transform:translateX(-50%);
-  z-index:200; padding:5px 18px; border-radius:0 0 10px 10px;
+  position:fixed; bottom:14px; left:50%; transform:translateX(-50%);
+  z-index:200; padding:5px 18px; border-radius:10px;
   font-size:12px; font-weight:500; white-space:nowrap;
   pointer-events:none; box-shadow:0 3px 10px rgba(0,0,0,.1);
 }
-.sync-saving  { background:#fff8e1;color:#b7860b;border:1px solid #ffe082;border-top:none; }
-.sync-saved   { background:#e8f5e9;color:#2e7d32;border:1px solid #a5d6a7;border-top:none; }
-.sync-offline { background:#fff3e0;color:#e65100;border:1px solid #ffcc80;border-top:none; }
+.sync-saving  { background:#fff8e1;color:#b7860b;border:1px solid #ffe082; }
+.sync-saved   { background:#e8f5e9;color:#2e7d32;border:1px solid #a5d6a7; }
+.sync-offline { background:#fff3e0;color:#e65100;border:1px solid #ffcc80; }
 .sync-bar-enter-active,.sync-bar-leave-active { transition:opacity .25s,transform .25s; }
-.sync-bar-enter-from,.sync-bar-leave-to { opacity:0;transform:translateX(-50%) translateY(-6px); }
+.sync-bar-enter-from,.sync-bar-leave-to { opacity:0;transform:translateX(-50%) translateY(6px); }
 
 /* ── View transitions ── */
 .view-enter-active,.view-leave-active { transition:opacity .25s ease,transform .25s ease; }

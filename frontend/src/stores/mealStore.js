@@ -11,7 +11,53 @@ import { ref, computed, watch } from 'vue'
 import { getClient } from '../lib/supabase.js'
 
 // ── Constants ─────────────────────────────────────────────────────────────
-const AUTO_CLEAR_MS = 2 * 24 * 60 * 60 * 1000  // 2 days
+const DATA_VERSION       = 3                          // 3 = restock list (Dec 2026)
+const BOUGHT_LOG_KEEP_MS = 7 * 24 * 60 * 60 * 1000   // keep "recently bought" for a week
+const RECENT_BOUGHT_MS   = 24 * 60 * 60 * 1000       // show it (with undo) for a day
+const REFRESH_MIN_MS     = 10 * 1000                 // reload when the app is reopened, at most every 10s
+
+// Ingredients most kitchens always have — sink to the bottom of a meal's ingredients
+// and skipped by "tick all". Changeable in the app with the 🏠 button.
+const DEFAULT_BASICS = [
+  'Salt', 'Water', 'Oil', 'Sugar', 'Black pepper', 'Pepper', 'Oil or ghee', 'Ghee or oil',
+  'Turmeric powder', 'Red chilli powder', 'Coriander powder', 'Cumin seeds', 'Cumin powder',
+  'Mustard seeds', 'Garam masala', 'Asafoetida',
+]
+
+// ── Ingredient name helpers ───────────────────────────────────────────────
+// "300g pasta (penne/rigatoni)" → "Pasta",  "4 tomatoes" → "Tomatoes"
+const QTY_RE = /^\s*\d+([.,/]\d+)?\s*(kg|g|ml|l|tbsp|tsp|cups?|cloves?|pcs?|x)?\b\.?\s*/i
+
+export function cleanIngName(raw) {
+  const original = String(raw || '').replace(/\s+/g, ' ').trim()
+  let s = original.replace(/\(.*?\)/g, ' ').replace(/\s+/g, ' ').trim()
+  s = s.replace(QTY_RE, '').trim()
+  if (!s) s = original
+  return s.charAt(0).toUpperCase() + s.slice(1)
+}
+
+function _singular(w) {
+  if (w.length <= 3) return w
+  if (w.endsWith('oes')) return w.slice(0, -2)
+  if (w.endsWith('ies')) return w.slice(0, -3) + 'y'
+  if (w.endsWith('ss') || w.endsWith('us')) return w
+  if (w.endsWith('s')) return w.slice(0, -1)
+  return w
+}
+
+/** Matching key, so "4 tomatoes", "Tomato" and "Tomatoes " are the same item. */
+export function normIng(raw) {
+  return cleanIngName(raw).toLowerCase().replace(/[’`]/g, "'").split(' ').map(_singular).join(' ')
+}
+
+const newId = (prefix) => `${prefix}${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`
+
+/** True when a Supabase error means "that table doesn't exist yet". */
+function isMissingTable(err) {
+  if (!err) return false
+  return ['42P01', 'PGRST205', 'PGRST204'].includes(err.code) ||
+    /does not exist|schema cache/i.test(err.message || '')
+}
 
 export const CAT_META = {
   breakfast: { emoji: '☀️',  label: 'Breakfast',     colorClass: 'cat-breakfast', pillClass: 'pill-breakfast' },
@@ -69,7 +115,17 @@ export const useMealStore = defineStore('meal', () => {
   const toast              = ref(null)
   const syncStatus         = ref('idle')
 
+  // ── Restock / shopping list (data version 3) ──
+  const staples        = ref([])     // [{ id(=key), key, name, section, position }]
+  const needed         = ref({})     // { key: { name, addedAt } }  — list_items table
+  const itemSettings   = ref({})     // { key: { store_id, basic, note } }
+  const boughtLog      = ref([])     // [{ id, key, name, boughtAt, refs, note }]
+  const restockReady   = ref(true)   // false until the one-time SQL update has been run
+  const loaded         = ref(false)
+
   let _toastTimer = null
+  let _pendingWrites = 0
+  let _lastLoadAt = 0
 
   // ── Toast ──────────────────────────────────────────────────────────────
   function showToast(message, type = 'success') {
@@ -88,6 +144,7 @@ export const useMealStore = defineStore('meal', () => {
 
   async function withSync(fn) {
     setSaving()
+    _pendingWrites++
     try {
       const result = await fn()
       setSaved()
@@ -97,14 +154,24 @@ export const useMealStore = defineStore('meal', () => {
       setOffline()
       showToast('Sync failed — check connection', 'error')
       throw err
+    } finally {
+      _pendingWrites--
     }
   }
 
+  /** Throw on a Supabase { error } result (for use inside withSync). */
+  async function sb(query) {
+    const { data, error } = await query
+    if (error) throw error
+    return data
+  }
+
   // ── Init: load all data from Supabase ──────────────────────────────────
-  async function initFromServer() {
+  async function initFromServer({ quiet = false } = {}) {
     const client = getClient()
     if (!client) { syncStatus.value = 'offline'; return }
-    syncStatus.value = 'saving'
+    if (!quiet) syncStatus.value = 'saving'
+    _lastLoadAt = Date.now()
     try {
       const [
         { data: recipesData,   error: e1 },
@@ -193,21 +260,167 @@ export const useMealStore = defineStore('meal', () => {
       }
       calendarMeals.value = calMap
 
-      syncStatus.value = 'idle'
+      await loadRestock(client)
+      if (restockReady.value) await migrateToRestock(client)
+
+      loaded.value = true
+      if (!quiet || syncStatus.value === 'offline') syncStatus.value = 'idle'
     } catch (err) {
       console.error('initFromServer failed:', err)
       syncStatus.value = 'offline'
     }
   }
 
-  // ── Auto-clear ─────────────────────────────────────────────────────────
-  function checkAutoClear(weekId) {
-    const last = lastActivityAt.value[weekId]
-    if (!last) return
-    if (Date.now() - last >= AUTO_CLEAR_MS) {
-      clearWeekSelections(weekId, true)
-      showToast('🔄 Selections auto-cleared (2 days since last use)', 'info')
+  /**
+   * Reload when the app comes back to the screen (e.g. after switching apps),
+   * so a list being ticked off on another phone shows up. Skipped while this
+   * phone still has changes on their way to Supabase.
+   */
+  function refreshIfStale() {
+    if (!getClient() || !loaded.value) return
+    if (_pendingWrites > 0) return
+    if (Date.now() - _lastLoadAt < REFRESH_MIN_MS) return
+    initFromServer({ quiet: true })
+  }
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') refreshIfStale()
+    })
+    window.addEventListener('focus', refreshIfStale)
+  }
+
+  async function loadRestock(client) {
+    const [
+      { data: stData,   error: s1 },
+      { data: liData,   error: s2 },
+      { data: setData,  error: s3 },
+      { data: blData,   error: s4 },
+    ] = await Promise.all([
+      client.from('staples').select('*').order('position').order('name'),
+      client.from('list_items').select('*'),
+      client.from('item_settings').select('*'),
+      client.from('bought_log').select('*').order('bought_at', { ascending: false }).limit(100),
+    ])
+    const err = s1 || s2 || s3 || s4
+    if (err) {
+      if (isMissingTable(err)) { restockReady.value = false; return }
+      throw err
     }
+    restockReady.value = true
+    staples.value = (stData || []).map(r => ({ id: r.key, key: r.key, name: r.name, section: r.section, position: r.position }))
+    needed.value = Object.fromEntries((liData || []).map(r => [r.key, { name: r.name, addedAt: Number(r.added_at) }]))
+    itemSettings.value = Object.fromEntries((setData || []).map(r => [r.key, { store_id: r.store_id, basic: !!r.basic, note: r.note }]))
+    boughtLog.value = (blData || []).map(r => ({
+      id: r.id, key: r.key, name: r.name, boughtAt: Number(r.bought_at), refs: r.refs || [], note: r.note,
+    }))
+
+    // Forget bought history older than a week
+    const cutoff = Date.now() - BOUGHT_LOG_KEEP_MS
+    if (boughtLog.value.some(b => b.boughtAt < cutoff)) {
+      boughtLog.value = boughtLog.value.filter(b => b.boughtAt >= cutoff)
+      client.from('bought_log').delete().lt('bought_at', cutoff).then(() => {})
+    }
+  }
+
+  /**
+   * One-time conversion of older data to the restock-list model.
+   * Runs once per database (tracked in app_meta.data_version). Before changing
+   * anything it saves a full copy of the old data in app_meta.backup_before_restock.
+   *  1. Store tags were saved per recipe by ingredient POSITION (broke when a
+   *     recipe was edited). Copy them to tags by ingredient NAME.
+   *  2. "Recipes" with no meal type (Vegetables, Dairy, Meat…) were really
+   *     restock lists — turn them into staples, then remove them from meals.
+   *  3. Old notes → notes by item name. 4. Seed "always at home" basics.
+   */
+  async function migrateToRestock(client) {
+    const { data: meta, error } = await client.from('app_meta').select('*').in('key', ['data_version', 'backup_before_restock'])
+    if (error) throw error
+    const version = meta.find(m => m.key === 'data_version')?.value?.version || 2
+    if (version >= DATA_VERSION) return
+    const hasBackup = meta.some(m => m.key === 'backup_before_restock')
+
+    // 0. Backup (only the first time)
+    if (!hasBackup) {
+      const tables = ['recipes', 'weeks', 'week_foods', 'stores', 'ingredient_stores',
+                      'checked_ingredients', 'ingredient_comments', 'calendar_meals']
+      const snapshot = { taken_at: new Date().toISOString() }
+      for (const t of tables) {
+        const { data, error: e } = await client.from(t).select('*')
+        if (e) throw e
+        snapshot[t] = data
+      }
+      const { error: eb } = await client.from('app_meta').upsert({ key: 'backup_before_restock', value: snapshot })
+      if (eb) throw eb
+    }
+
+    // 1 + 3 + 4. Item settings (built on top of anything already there)
+    const storeIds = new Set(stores.value.map(s => s.id))
+    const settings = JSON.parse(JSON.stringify(itemSettings.value))
+    const ensure = (k) => (settings[k] ||= { store_id: null, basic: false, note: null })
+    for (const r of recipes.value) {
+      const map = recipeStores.value[r.id] || {}
+      ;(r.ingredients || []).forEach((ing, idx) => {
+        const sid = map[idx]
+        const k = normIng(ing)
+        if (k && sid && storeIds.has(sid) && !settings[k]?.store_id) ensure(k).store_id = sid
+      })
+    }
+    for (const [ck, c] of Object.entries(ingredientComments.value)) {
+      const [wId, fId, idx] = ck.split(':').map(Number)
+      const week = weeks.value.find(w => w.id === wId)
+      const food = week && Object.values(week.categories).flat().find(f => f.id === fId)
+      const ing = food && getFoodIngredients(food)[idx]
+      if (ing && c?.text && !settings[normIng(ing)]?.note) ensure(normIng(ing)).note = c.text
+    }
+    if (!hasBackup) for (const b of DEFAULT_BASICS) ensure(normIng(b)).basic = true
+    const settingRows = Object.entries(settings).map(([key, v]) => ({ key, store_id: v.store_id, basic: !!v.basic, note: v.note || null }))
+    if (settingRows.length) {
+      const { error: es } = await client.from('item_settings').upsert(settingRows)
+      if (es) throw es
+    }
+    itemSettings.value = settings
+
+    // 2. Pseudo-recipes → staples (save staples BEFORE removing anything)
+    const pseudo = recipes.value.filter(r => !r.category)
+    if (pseudo.length) {
+      const rows = []
+      for (const r of pseudo) {
+        for (const ing of r.ingredients || []) {
+          const key = normIng(ing)
+          if (!key || rows.some(x => x.key === key) || staples.value.some(x => x.key === key)) continue
+          rows.push({ key, name: cleanIngName(ing), section: r.name, position: staples.value.length + rows.length })
+        }
+      }
+      if (rows.length) {
+        const { error: e2 } = await client.from('staples').upsert(rows)
+        if (e2) throw e2
+        staples.value.push(...rows.map(r => ({ id: r.key, ...r })))
+      }
+      const ids = pseudo.map(r => r.id)
+      const { error: e3 } = await client.from('week_foods').delete().in('recipe_id', ids)
+      if (e3) throw e3
+      const { error: e4 } = await client.from('recipes').delete().in('id', ids)
+      if (e4) throw e4
+      recipes.value = recipes.value.filter(r => !ids.includes(r.id))
+      for (const w of weeks.value) {
+        for (const cat of Object.keys(w.categories)) {
+          const gone = w.categories[cat].filter(f => ids.includes(f.recipeId))
+          w.categories[cat] = w.categories[cat].filter(f => !ids.includes(f.recipeId))
+          for (const f of gone) {
+            for (const k of Object.keys(checkedIngredients.value)) {
+              if (k.startsWith(`${w.id}:${f.id}:`)) delete checkedIngredients.value[k]
+            }
+          }
+        }
+      }
+      for (const [d, meals] of Object.entries(calendarMeals.value)) {
+        for (const cat of Object.keys(meals)) meals[cat] = meals[cat].filter(m => !ids.includes(m.recipeId))
+      }
+    }
+
+    const { error: ev } = await client.from('app_meta').upsert({ key: 'data_version', value: { version: DATA_VERSION } })
+    if (ev) throw ev
+    if (pseudo.length) showToast(`Moved ${pseudo.map(r => r.name).join(', ')} to the Running low list`, 'info')
   }
 
   // ── Recipe actions ─────────────────────────────────────────────────────
@@ -469,43 +682,50 @@ export const useMealStore = defineStore('meal', () => {
     return Object.entries(checkedIngredients.value).filter(([k, v]) => k.startsWith(prefix) && v).length
   }
 
-  // ── Ingredient comments ────────────────────────────────────────────────
-  function _ingKey(weekId, foodId, ingIdx) {
-    return `${weekId}:${foodId}:${ingIdx}`
+  // ── Item settings: store, "always at home", note — by item NAME ─────────
+  function _setting(name) {
+    return itemSettings.value[normIng(name)] || null
   }
 
-  function getIngredientComment(weekId, foodId, ingIdx) {
-    return ingredientComments.value[_ingKey(weekId, foodId, ingIdx)]?.text || ''
+  /** Save one item's settings row (full row, so nothing else is wiped). */
+  function _saveSetting(key, patch) {
+    if (!restockReady.value) { showToast('Run the one-time database update first (see the Shopping list tab)', 'error'); return }
+    const cur = itemSettings.value[key] || { store_id: null, basic: false, note: null }
+    const next = { ...cur, ...patch }
+    itemSettings.value[key] = next
+    withSync(() => sb(db().from('item_settings').upsert({
+      key, store_id: next.store_id ?? null, basic: !!next.basic, note: next.note || null,
+    })))
   }
 
-  async function setIngredientComment(weekId, foodId, ingIdx, text) {
-    const key     = _ingKey(weekId, foodId, ingIdx)
-    const cleaned = text?.trim() || ''
-    if (!cleaned) {
-      delete ingredientComments.value[key]
-      withSync(() =>
-        db().from('ingredient_comments')
-          .delete().eq('week_id', weekId).eq('food_id', foodId).eq('ing_index', ingIdx)
-          .then(({ error }) => { if (error) throw error })
-      )
-    } else {
-      ingredientComments.value[key] = { text: cleaned, createdAt: Date.now() }
-      withSync(() =>
-        db().from('ingredient_comments')
-          .upsert({ week_id: weekId, food_id: foodId, ing_index: ingIdx, text: cleaned })
-          .then(({ error }) => { if (error) throw error })
-      )
-    }
+  function storeForName(name) {
+    const sid = _setting(name)?.store_id
+    return sid && stores.value.some(s => s.id === sid) ? sid : null
   }
 
-  function pruneExpiredIngredientComments() {
-    const now = Date.now()
-    for (const [key, val] of Object.entries(ingredientComments.value)) {
-      const { createdAt } = val
-      if (!createdAt || (now - createdAt) >= AUTO_CLEAR_MS) {
-        delete ingredientComments.value[key]
-      }
-    }
+  function setStoreForName(name, storeId) {
+    const key = normIng(name)
+    if (key) _saveSetting(key, { store_id: storeId ?? null })
+  }
+
+  function isBasic(name) {
+    return !!_setting(name)?.basic
+  }
+
+  function toggleBasic(name) {
+    const key = normIng(name)
+    const nowBasic = !itemSettings.value[key]?.basic
+    _saveSetting(key, { basic: nowBasic })
+    showToast(nowBasic ? `${cleanIngName(name)} marked as always at home` : `${cleanIngName(name)} will show in ingredient lists again`, 'info')
+  }
+
+  function getNote(name) {
+    return _setting(name)?.note || ''
+  }
+
+  function setNote(name, text) {
+    const key = normIng(name)
+    if (key) _saveSetting(key, { note: (text || '').trim() || null })
   }
 
   // ── Store management ───────────────────────────────────────────────────
@@ -518,7 +738,7 @@ export const useMealStore = defineStore('meal', () => {
       position: stores.value.length,
     }
     return await withSync(async () => {
-      await db().from('stores').insert(s)
+      await sb(db().from('stores').insert(s))
       stores.value.push(s)
       showToast(`"${s.name}" added`)
       return s
@@ -529,138 +749,217 @@ export const useMealStore = defineStore('meal', () => {
     const idx = stores.value.findIndex(s => s.id === storeId)
     if (idx === -1) return
     stores.value[idx] = { ...stores.value[idx], ...payload }
-    withSync(() =>
-      db().from('stores').update(payload).eq('id', storeId)
-        .then(({ error }) => { if (error) throw error })
-    )
+    withSync(() => sb(db().from('stores').update(payload).eq('id', storeId)))
     showToast(`"${payload.name}" updated`)
   }
 
+  /** Move every item tagged with one store to another (used before deleting a store). */
   async function reassignStore(fromId, toId) {
-    // Move all recipeStores entries from fromId to toId
-    for (const recipeId of Object.keys(recipeStores.value)) {
-      for (const [idx, sid] of Object.entries(recipeStores.value[recipeId])) {
-        if (sid === fromId) {
-          recipeStores.value[recipeId][idx] = toId
-          withSync(() =>
-            db().from('ingredient_stores')
-              .update({ store_id: toId })
-              .eq('recipe_id', recipeId).eq('ing_index', idx)
-              .eq('store_id', fromId)
-              .then(({ error }) => { if (error) throw error })
-          )
-        }
-      }
-    }
+    for (const v of Object.values(itemSettings.value)) if (v.store_id === fromId) v.store_id = toId
+    withSync(() => sb(db().from('item_settings').update({ store_id: toId }).eq('store_id', fromId)))
   }
 
   async function deleteStore(storeId) {
     stores.value = stores.value.filter(s => s.id !== storeId)
-    withSync(() => db().from('stores').delete().eq('id', storeId).then(({ error }) => { if (error) throw error }))
+    for (const v of Object.values(itemSettings.value)) if (v.store_id === storeId) v.store_id = null
+    withSync(() => sb(db().from('stores').delete().eq('id', storeId)))   // item_settings.store_id → NULL in the DB
     showToast('Store removed', 'info')
   }
 
   function storeUsageCount(storeId) {
-    return Object.values(recipeStores.value).reduce((acc, ingMap) =>
-      acc + Object.values(ingMap).filter(s => s === storeId).length, 0)
+    return Object.values(itemSettings.value).filter(v => v.store_id === storeId).length
   }
 
-  function resolveIngStore(weekId, foodId, ingIdx, recipeId) {
-    const overrideKey = `${weekId}:${foodId}:${ingIdx}`
-    if (weekOverrides.value[overrideKey] !== undefined) return weekOverrides.value[overrideKey]
-    return recipeStores.value[recipeId]?.[ingIdx] ?? null
+  // ── Staples (the "Running low?" buttons) ───────────────────────────────
+  const staplesBySection = computed(() => {
+    const out = []
+    for (const s of staples.value) {
+      const sec = s.section || 'Other'
+      let g = out.find(x => x.section === sec)
+      if (!g) { g = { section: sec, items: [] }; out.push(g) }
+      g.items.push(s)
+    }
+    return out
+  })
+
+  function addStaple(name, section) {
+    if (!restockReady.value) return null
+    const key = normIng(name)
+    if (!key) return null
+    if (staples.value.some(s => s.key === key)) {
+      showToast(`${cleanIngName(name)} is already in your list`, 'info')
+      return null
+    }
+    const row = { key, name: cleanIngName(name), section: (section || '').trim() || 'Other', position: staples.value.length }
+    staples.value.push({ id: key, ...row })
+    withSync(() => sb(db().from('staples').insert(row)))
+    return row
   }
 
-  async function setIngStore(weekId, foodId, ingIdx, recipeId, storeId) {
-    const overrideKey = `${weekId}:${foodId}:${ingIdx}`
-    if (storeId === null) {
-      delete weekOverrides.value[overrideKey]
+  function removeStaple(key) {
+    staples.value = staples.value.filter(s => s.key !== key)
+    withSync(() => sb(db().from('staples').delete().eq('key', key)))
+  }
+
+  // ── Shopping list ──────────────────────────────────────────────────────
+  function isNeeded(name) {
+    return !!needed.value[normIng(name)]
+  }
+
+  function _addNeeded(key, name) {
+    const item = { name: cleanIngName(name), addedAt: Date.now() }
+    needed.value[key] = item
+    withSync(() => sb(db().from('list_items').upsert({ key, name: item.name, added_at: item.addedAt })))
+  }
+
+  function _removeNeeded(key) {
+    delete needed.value[key]
+    withSync(() => sb(db().from('list_items').delete().eq('key', key)))
+  }
+
+  function toggleNeeded(name) {
+    if (!restockReady.value) { showToast('Run the one-time database update first (see the top of this page)', 'error'); return }
+    const key = normIng(name)
+    if (!key) return
+    if (needed.value[key]) _removeNeeded(key)
+    else _addNeeded(key, name)
+  }
+
+  function addToList(name) {
+    if (!restockReady.value) { showToast('Run the one-time database update first (see the top of this page)', 'error'); return false }
+    const key = normIng(name)
+    if (!key) return false
+    if (shoppingKeys.value.has(key)) {
+      showToast(`${cleanIngName(name)} is already on the list`, 'info')
+      return false
+    }
+    _addNeeded(key, name)
+    return true
+  }
+
+  /**
+   * Everything to buy, merged by item name:
+   *  - items added directly (Running low buttons / "Add an item"), and
+   *  - ingredients ticked in any week's meals.
+   * Nothing expires: items stay until marked bought.
+   */
+  const shoppingList = computed(() => {
+    const map = new Map()
+    const add = (key, rawName, ref, from, addedAt) => {
+      let it = map.get(key)
+      if (!it) { it = { key, name: cleanIngName(rawName), from: [], refs: [], addedAt: addedAt || 0 }; map.set(key, it) }
+      if (from && !it.from.includes(from)) it.from.push(from)
+      it.refs.push(ref)
+    }
+    for (const [key, n] of Object.entries(needed.value)) add(key, n.name, { type: 'needed' }, null, n.addedAt)
+    for (const week of weeks.value) {
+      for (const foods of Object.values(week.categories || {})) {
+        for (const food of foods) {
+          getFoodIngredients(food).forEach((ing, idx) => {
+            const ck = `${week.id}:${food.id}:${idx}`
+            if (checkedIngredients.value[ck]) add(normIng(ing), ing, { type: 'meal', ck }, food.name, 0)
+          })
+        }
+      }
+    }
+    return [...map.values()].map(it => ({
+      ...it,
+      storeId: storeForName(it.key),
+      note: itemSettings.value[it.key]?.note || '',
+    }))
+  })
+
+  const shoppingKeys = computed(() => new Set(shoppingList.value.map(i => i.key)))
+
+  function isOnList(name) {
+    return shoppingKeys.value.has(normIng(name))
+  }
+
+  /** Grouped by store (in Stores order), untagged last. */
+  const shoppingByStore = computed(() => {
+    const groups = []
+    const byName = (a, b) => a.name.localeCompare(b.name)
+    for (const s of stores.value) {
+      const items = shoppingList.value.filter(i => i.storeId === s.id).sort(byName)
+      if (items.length) groups.push({ store: s, items })
+    }
+    const untagged = shoppingList.value.filter(i => !i.storeId).sort(byName)
+    if (untagged.length) groups.push({ store: null, items: untagged })
+    return groups
+  })
+
+  function _setMealTick(ck, on) {
+    const [weekId, foodId, idx] = ck.split(':').map(Number)
+    if (on) {
+      checkedIngredients.value[ck] = true
+      withSync(() => db().from('checked_ingredients')
+        .insert({ week_id: weekId, food_id: foodId, ing_index: idx })
+        .then(({ error }) => { if (error && error.code !== '23505') throw error }))
     } else {
-      weekOverrides.value[overrideKey] = storeId
-    }
-    if (recipeId) await setRecipeIngStore(recipeId, ingIdx, storeId)
-  }
-
-  async function setRecipeIngStore(recipeId, ingIdx, storeId) {
-    if (!recipeStores.value[recipeId]) recipeStores.value[recipeId] = {}
-    if (storeId === null) {
-      delete recipeStores.value[recipeId][ingIdx]
-      withSync(() =>
-        db().from('ingredient_stores').delete()
-          .eq('recipe_id', recipeId).eq('ing_index', ingIdx)
-          .then(({ error }) => { if (error) throw error })
-      )
-    } else {
-      recipeStores.value[recipeId][ingIdx] = storeId
-      withSync(() =>
-        db().from('ingredient_stores')
-          .upsert({ recipe_id: recipeId, ing_index: ingIdx, store_id: storeId })
-          .then(({ error }) => { if (error) throw error })
-      )
+      delete checkedIngredients.value[ck]
+      withSync(() => sb(db().from('checked_ingredients')
+        .delete().eq('week_id', weekId).eq('food_id', foodId).eq('ing_index', idx)))
     }
   }
 
-  // ── Shopping list / WhatsApp ───────────────────────────────────────────
-  function buildShoppingList(weekId) {
-    const week = weeks.value.find(w => w.id === weekId)
-    if (!week) return {}
-    const result = {}
-    for (const [cat, foods] of Object.entries(week.categories)) {
-      const items = []
-      for (const food of foods) {
-        const ings = getFoodIngredients(food)
-        ings.forEach((ing, idx) => {
-          if (isIngredientChecked(weekId, food.id, idx)) {
-            items.push({ food: food.name, ingredient: ing })
-          }
-        })
-      }
-      if (items.length) result[cat] = items
+  function markBought(key) {
+    const item = shoppingList.value.find(i => i.key === key)
+    if (!item) return
+    for (const r of item.refs) {
+      if (r.type === 'needed') _removeNeeded(key)
+      else _setMealTick(r.ck, false)
     }
-    return result
+    const note = itemSettings.value[key]?.note || null
+    if (note) _saveSetting(key, { note: null })
+    const entry = { id: newId('b'), key, name: item.name, boughtAt: Date.now(), refs: item.refs, note }
+    boughtLog.value.unshift(entry)
+    withSync(() => sb(db().from('bought_log').insert({
+      id: entry.id, key, name: entry.name, bought_at: entry.boughtAt, refs: entry.refs, note,
+    })))
   }
 
-  function buildWhatsAppText(weekId) {
-    pruneExpiredIngredientComments()
-    const week = weeks.value.find(w => w.id === weekId)
-    if (!week) return ''
-    const label = week.label + (week.dates ? ` (${week.dates})` : '')
-    let msg = `🛒 *Shopping List — ${label}*\n📅 Market Day: Friday / Saturday\n\n`
-    const storeMap = {}
-    for (const [cat, foods] of Object.entries(week.categories)) {
-      for (const food of foods) {
-        const ings = getFoodIngredients(food)
-        ings.forEach((ing, idx) => {
-          if (!isIngredientChecked(weekId, food.id, idx)) return
-          const storeId = resolveIngStore(weekId, food.id, idx, food.recipeId) || '__none__'
-          const comment = getIngredientComment(weekId, food.id, idx)
-          if (!storeMap[storeId]) storeMap[storeId] = {}
-          if (!storeMap[storeId][cat]) storeMap[storeId][cat] = []
-          storeMap[storeId][cat].push({ ingredient: ing, food: food.name, comment })
-        })
-      }
+  function markStoreBought(storeId) {
+    const group = shoppingByStore.value.find(g => (g.store?.id ?? null) === storeId)
+    if (!group) return
+    const keys = group.items.map(i => i.key)
+    keys.forEach(markBought)
+    showToast(`${keys.length} item${keys.length !== 1 ? 's' : ''} marked bought`)
+  }
+
+  /** Put a bought item back on the list (undo a mis-tap). */
+  function undoBought(logId) {
+    const entry = boughtLog.value.find(b => b.id === logId)
+    if (!entry) return
+    let restored = false
+    for (const r of entry.refs || []) {
+      if (r.type === 'needed') { _addNeeded(entry.key, entry.name); restored = true; continue }
+      const [wId, fId] = r.ck.split(':').map(Number)
+      const week = weeks.value.find(w => w.id === wId)
+      const stillThere = week && Object.values(week.categories).flat().some(f => f.id === fId)
+      if (stillThere) { _setMealTick(r.ck, true); restored = true }
     }
-    for (const store of stores.value) {
-      const catMap = storeMap[store.id]
-      if (!catMap) continue
-      msg += `*${store.emoji} ${store.name}*\n`
-      for (const cat of CATEGORIES) {
-        const items = catMap[cat]
-        if (!items?.length) continue
-        msg += `  _${CAT_META[cat].emoji} ${CAT_META[cat].label}_\n`
-        items.forEach(({ ingredient, food, comment }) => {
-          msg += `    • ${ingredient}${comment ? ` — ${comment}` : ''}  _(${food})_\n`
-        })
-      }
-      msg += '\n'
-    }
-    const untagged = storeMap['__none__']
-    if (untagged) {
-      msg += `*🛍️ Untagged*\n`
-      for (const cat of CATEGORIES) {
-        ;(untagged[cat] || []).forEach(({ ingredient, food, comment }) => {
-          msg += `  • ${ingredient}${comment ? ` — ${comment}` : ''}  _(${food})_\n`
-        })
+    if (!restored) _addNeeded(entry.key, entry.name)   // the meal was removed since
+    if (entry.note) _saveSetting(entry.key, { note: entry.note })
+    boughtLog.value = boughtLog.value.filter(b => b.id !== logId)
+    withSync(() => sb(db().from('bought_log').delete().eq('id', logId)))
+  }
+
+  const recentlyBought = computed(() => {
+    const cutoff = Date.now() - RECENT_BOUGHT_MS
+    return boughtLog.value.filter(b => b.boughtAt >= cutoff)
+  })
+
+  /** WhatsApp message: link to tick items off, then Store → items (each once). */
+  function buildWhatsAppText() {
+    const today = new Date().toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short' })
+    let msg = `🛒 *Shopping List* — ${today}\n`
+    if (typeof window !== 'undefined') msg += `✅ Tick items off here: ${window.location.origin}\n`
+    msg += '\n'
+    for (const g of shoppingByStore.value) {
+      msg += g.store ? `*${g.store.emoji} ${g.store.name}*\n` : `*🛍️ Anywhere*\n`
+      for (const it of g.items) {
+        const from = it.from.length ? `  _(${it.from.join(', ')})_` : ''
+        msg += `  • ${it.name}${it.note ? ` — ${it.note}` : ''}${from}\n`
       }
       msg += '\n'
     }
@@ -818,13 +1117,13 @@ export const useMealStore = defineStore('meal', () => {
   return {
     // State
     recipes, weeks, stores, recipeStores, checkedIngredients,
-    ingredientComments, calendarMeals, toast, syncStatus,
+    calendarMeals, toast, syncStatus, staples, restockReady,
 
     // Recipe
     addRecipe, updateRecipe, deleteRecipe, getRecipeById,
 
     // Week
-    addWeek, copyWeek, updateWeekLabel, deleteWeek, checkAutoClear,
+    addWeek, copyWeek, updateWeekLabel, deleteWeek,
 
     // Food
     addFoodToWeek, removeFoodFromWeek, getFoodIngredients,
@@ -835,13 +1134,18 @@ export const useMealStore = defineStore('meal', () => {
 
     // Stores
     addStore, updateStore, deleteStore, reassignStore, storeUsageCount,
-    resolveIngStore, setIngStore, setRecipeIngStore,
+    storeForName, setStoreForName,
 
-    // Comments
-    getIngredientComment, setIngredientComment,
+    // Notes & basics
+    getNote, setNote, isBasic, toggleBasic,
 
-    // Shopping
-    buildShoppingList, buildWhatsAppText,
+    // Staples (Running low)
+    staplesBySection, addStaple, removeStaple,
+
+    // Shopping list
+    isNeeded, toggleNeeded, addToList, isOnList,
+    shoppingList, shoppingByStore, markBought, markStoreBought,
+    undoBought, recentlyBought, buildWhatsAppText,
 
     // Calendar
     getDayMeals, addRecipeToDay, removeRecipeFromDay,
@@ -852,7 +1156,7 @@ export const useMealStore = defineStore('meal', () => {
     totalRecipes, totalWeeks, recipesByCategory,
 
     // Sync
-    syncStatus, initFromServer,
+    syncStatus, initFromServer, refreshIfStale,
 
     // Utils
     showToast,

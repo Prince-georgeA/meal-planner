@@ -6,8 +6,8 @@
       <p class="hero-eyebrow"> Kitchen Planner</p>
       <h1 class="hero-title">Plan the  week,<br /><em>enjoy your meal</em></h1>
       <p class="hero-sub">
-        Organise meals by week, tick off ingredients, and send  shopping
-        list to WhatsApp on market day (Fri / Sat).
+        Plan meals by week, tick the ingredients you need, and they go
+        straight onto your Shopping list, merged with anything that's running low.
       </p>
     </section>
 
@@ -269,9 +269,9 @@
                   <span class="ing-dot">·</span>
                   <span class="ing-label">{{ ing }}</span>
                   <StorePill
-                    :model-value="store.recipeStores[selectedRecipe.id]?.[i] ?? null"
+                    :model-value="store.storeForName(ing)"
                     :stores="store.stores"
-                    @update:model-value="id => store.setRecipeIngStore(selectedRecipe.id, i, id)"
+                    @update:model-value="id => store.setStoreForName(ing, id)"
                   />
                 </li>
               </ul>
@@ -338,9 +338,10 @@
                       @keydown.backspace="removeDraftIfEmpty(i, $event)"
                     />
                     <StorePill
-                      :model-value="store.recipeStores[selectedRecipe.id]?.[i] ?? null"
+                      v-if="draft.ingredients[i]?.trim()"
+                      :model-value="store.storeForName(draft.ingredients[i])"
                       :stores="store.stores"
-                      @update:model-value="id => store.setRecipeIngStore(selectedRecipe.id, i, id)"
+                      @update:model-value="id => store.setStoreForName(draft.ingredients[i], id)"
                     />
                     <button
                       class="btn-remove-ing"
