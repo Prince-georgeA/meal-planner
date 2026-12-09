@@ -111,8 +111,23 @@
         </ul>
       </details>
 
+      <!-- Notes (last section of the list) -->
+      <div v-if="store.restockReady" class="notes">
+        <label class="notes-label" for="list-notes">📝 Notes</label>
+        <textarea
+          id="list-notes"
+          ref="notesRef"
+          class="form-input notes-input"
+          :value="store.listNotes"
+          @input="onNotes"
+          rows="2"
+          placeholder="Anything else — e.g. check the specials, birthday card for Mum…"
+        ></textarea>
+        <p class="notes-hint">Shared with everyone using the list · included in the WhatsApp message</p>
+      </div>
+
       <!-- Start fresh -->
-      <div v-if="store.restockReady && (store.shoppingList.length || store.recentlyBought.length)" class="fresh">
+      <div v-if="store.restockReady && (store.shoppingList.length || store.recentlyBought.length || store.listNotes.trim())" class="fresh">
         <template v-if="!confirmReset">
           <button class="fresh-btn" @click="confirmReset = true">🔄 Start fresh</button>
           <span class="fresh-hint">
@@ -143,8 +158,46 @@
         No regular items yet. Tap <strong>✏️ Edit</strong> to add the things you buy most weeks.
       </div>
 
-      <div v-for="sec in store.staplesBySection" :key="sec.section" class="section">
-        <p class="section-name">{{ sec.section }}</p>
+      <div
+        v-for="(sec, si) in store.staplesBySection"
+        :key="sec.section"
+        class="section"
+        :class="{ 'section-editing': editing }"
+      >
+        <!-- Normal: just the name -->
+        <p v-if="!editing" class="section-name">{{ sec.section }}</p>
+
+        <!-- Edit: rename / move / delete the category -->
+        <div v-else class="section-bar">
+          <form v-if="renaming === sec.section" class="section-rename" @submit.prevent="saveRename(sec.section)">
+            <input
+              class="form-input"
+              v-model="renameDraft"
+              ref="renameInput"
+              enterkeyhint="done"
+              @keydown.esc="renaming = null"
+              @blur="saveRename(sec.section)"
+              aria-label="Category name"
+            />
+          </form>
+          <template v-else-if="deleting === sec.section">
+            <span class="section-confirm">
+              Delete <strong>{{ sec.section }}</strong> and its {{ sec.items.length }} item{{ sec.items.length !== 1 ? 's' : '' }}?
+            </span>
+            <button class="btn btn-ghost btn-xs" @click="deleting = null">Cancel</button>
+            <button class="btn btn-danger btn-xs sec-delete-yes" @click="confirmDelete(sec.section)">Delete</button>
+          </template>
+          <template v-else>
+            <button class="section-name section-name-btn" @click="startRename(sec.section)" title="Rename">
+              {{ sec.section }} <span class="sec-pencil">✏️</span>
+            </button>
+            <span class="sec-tools">
+              <button class="sec-btn" :disabled="si === 0" @click="store.moveSection(sec.section, -1)" :aria-label="`Move ${sec.section} up`">▲</button>
+              <button class="sec-btn" :disabled="si === store.staplesBySection.length - 1" @click="store.moveSection(sec.section, 1)" :aria-label="`Move ${sec.section} down`">▼</button>
+              <button class="sec-btn sec-del" @click="deleting = sec.section" :aria-label="`Delete ${sec.section}`">🗑</button>
+            </span>
+          </template>
+        </div>
         <div class="chips">
           <div
             v-for="s in sec.items"
@@ -189,13 +242,13 @@
         </datalist>
         <button class="btn btn-primary" type="submit" :disabled="!stapleName.trim()">＋ Add</button>
       </form>
-      <p v-if="editing" class="edit-hint">Tap a store to change where you usually buy that item. Tap ✕ to remove an item.</p>
+      <p v-if="editing" class="edit-hint">Tap a store to change where you usually buy that item. Tap ✕ to remove an item. Tap a category's name to rename it; ▲ ▼ to reorder; 🗑 to delete it.</p>
     </section>
   </div>
 </template>
 
 <script setup>
-import { ref, computed, nextTick } from 'vue'
+import { ref, computed, nextTick, watch, onMounted } from 'vue'
 import { useMealStore } from '../stores/mealStore.js'
 import { loadStoredCredentials } from '../lib/supabase.js'
 import RESTOCK_SQL from '../lib/schema_restock.sql?raw'
@@ -206,6 +259,44 @@ const store = useMealStore()
 
 const editing = ref(false)
 const onList = computed(() => store.shoppingKeys)
+
+// ── Category editing ──
+const renaming = ref(null)
+const renameDraft = ref('')
+const renameInput = ref(null)
+const deleting = ref(null)
+async function startRename(name) {
+  deleting.value = null
+  renaming.value = name
+  renameDraft.value = name
+  await nextTick()
+  const el = Array.isArray(renameInput.value) ? renameInput.value[0] : renameInput.value
+  el?.focus(); el?.select()
+}
+function saveRename(name) {
+  if (renaming.value !== name) return
+  store.renameSection(name, renameDraft.value)
+  renaming.value = null
+}
+function confirmDelete(name) {
+  store.deleteSection(name)
+  deleting.value = null
+}
+
+// ── Notes: grow the box with its text ──
+const notesRef = ref(null)
+function fitNotes() {
+  const el = notesRef.value
+  if (!el) return
+  el.style.height = 'auto'
+  el.style.height = `${Math.min(el.scrollHeight + 2, 320)}px`
+}
+function onNotes(e) {
+  store.setListNotes(e.target.value)
+  fitNotes()
+}
+watch(() => store.listNotes, () => nextTick(fitNotes))
+onMounted(() => nextTick(fitNotes))
 const confirmReset = ref(false)
 const autoDays = computed(() => Number(store.listSettings?.autoResetDays) || 0)
 async function doReset() {
@@ -404,6 +495,35 @@ function shareWhatsApp() {
 
 /* ── Restock chips ── */
 .section + .section { margin-top: 12px; }
+/* Category tools (Edit mode) */
+.section-bar { display: flex; align-items: center; gap: 6px; margin-bottom: 6px; min-height: 30px; flex-wrap: wrap; }
+.section-name-btn {
+  background: none; border: none; padding: 4px 0; margin: 0; cursor: pointer;
+  font-family: inherit; text-align: left;
+}
+.sec-pencil { font-size: 11px; opacity: 0.7; text-transform: none; letter-spacing: 0; }
+.sec-tools { margin-left: auto; display: inline-flex; gap: 4px; }
+.sec-btn {
+  width: 30px; height: 30px; border-radius: 8px;
+  border: 1px solid var(--parchment-dark); background: #fff; color: var(--brown-mid);
+  font-size: 12px; cursor: pointer; display: inline-flex; align-items: center; justify-content: center;
+}
+.sec-btn:disabled { opacity: 0.3; cursor: default; }
+.sec-btn:not(:disabled):hover { border-color: var(--sage); color: var(--sage); }
+.sec-del:hover { border-color: var(--terracotta) !important; }
+.section-rename { flex: 1; }
+.section-rename .form-input { padding: 6px 10px; font-size: 14px; }
+.section-confirm { flex: 1; font-size: 13px; color: var(--charcoal); }
+.btn-danger { background: var(--terracotta, #c4552e); color: #fff; border: none; }
+.section-editing { padding: 8px 0; border-top: 1px dashed var(--parchment); }
+.section-editing:first-of-type { border-top: none; }
+
+/* Notes */
+.notes { margin-top: 16px; }
+.notes-label { display: block; font-size: 13px; font-weight: 600; color: var(--charcoal); margin-bottom: 6px; }
+.notes-input { width: 100%; resize: none; min-height: 60px; line-height: 1.5; font-size: 14px; font-family: var(--font-body); }
+.notes-hint { font-size: 11.5px; color: var(--brown-lt); margin-top: 4px; }
+
 .section-name {
   font-size: 11px;
   text-transform: uppercase;
