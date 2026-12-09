@@ -261,7 +261,11 @@ export const useMealStore = defineStore('meal', () => {
       calendarMeals.value = calMap
 
       await loadRestock(client)
-      if (restockReady.value) await migrateToRestock(client)
+      if (restockReady.value) {
+        await migrateToRestock(client)
+        await loadResetMeta(client)
+        await checkAutoReset(client)
+      }
 
       loaded.value = true
       if (!quiet || syncStatus.value === 'offline') syncStatus.value = 'idle'
@@ -640,6 +644,7 @@ export const useMealStore = defineStore('meal', () => {
     const isNowChecked = !checkedIngredients.value[key]
     checkedIngredients.value[key] = isNowChecked
     lastActivityAt.value[weekId] = Date.now()
+    touchList()
     if (isNowChecked) {
       withSync(() =>
         db().from('checked_ingredients')
@@ -665,6 +670,7 @@ export const useMealStore = defineStore('meal', () => {
       if (key.startsWith(prefix)) delete checkedIngredients.value[key]
     }
     delete lastActivityAt.value[weekId]
+    touchList()
     withSync(() =>
       db().from('checked_ingredients').delete().eq('week_id', weekId)
         .then(({ error }) => { if (error) throw error })
@@ -809,11 +815,13 @@ export const useMealStore = defineStore('meal', () => {
   function _addNeeded(key, name) {
     const item = { name: cleanIngName(name), addedAt: Date.now() }
     needed.value[key] = item
+    touchList()
     withSync(() => sb(db().from('list_items').upsert({ key, name: item.name, added_at: item.addedAt })))
   }
 
   function _removeNeeded(key) {
     delete needed.value[key]
+    touchList()
     withSync(() => sb(db().from('list_items').delete().eq('key', key)))
   }
 
@@ -889,6 +897,7 @@ export const useMealStore = defineStore('meal', () => {
   })
 
   function _setMealTick(ck, on) {
+    touchList()
     const [weekId, foodId, idx] = ck.split(':').map(Number)
     if (on) {
       checkedIngredients.value[ck] = true
@@ -965,6 +974,133 @@ export const useMealStore = defineStore('meal', () => {
     }
     msg += `_Sent from MealPlanner_ 🥘`
     return encodeURIComponent(msg)
+  }
+
+  // ── Reset: "Start fresh" button and automatic clear after N quiet days ──
+  // The list clears itself only when NOTHING on it has changed for N days
+  // (adding, ticking, buying all count), so a list you're still using never vanishes.
+  // Every reset is saved first and can be undone for a day.
+  const DAY_MS = 24 * 60 * 60 * 1000
+  const listSettings   = ref({ autoResetDays: 4 })
+  const listActivityAt = ref(0)
+  const lastReset      = ref(null)   // { at, auto, days, needed, ticks, bought, notes, undone, dismissed }
+  let _activityTimer = null
+
+  async function loadResetMeta(client) {
+    const { data, error } = await client.from('app_meta').select('*')
+      .in('key', ['list_settings', 'list_activity', 'last_reset'])
+    if (error) throw error
+    const get = k => data.find(m => m.key === k)?.value
+    listSettings.value   = { autoResetDays: 4, ...(get('list_settings') || {}) }
+    listActivityAt.value = Number(get('list_activity')?.at || 0)
+    lastReset.value      = get('last_reset') || null
+  }
+
+  /** Note that the list changed (saved at most every couple of seconds). */
+  function touchList() {
+    listActivityAt.value = Date.now()
+    if (!restockReady.value) return
+    clearTimeout(_activityTimer)
+    _activityTimer = setTimeout(() => {
+      withSync(() => sb(db().from('app_meta').upsert({ key: 'list_activity', value: { at: listActivityAt.value } })))
+    }, 2000)
+  }
+
+  async function checkAutoReset(client) {
+    const days = Number(listSettings.value.autoResetDays) || 0
+    if (!listActivityAt.value) {          // first run: start the clock now
+      listActivityAt.value = Date.now()
+      await client.from('app_meta').upsert({ key: 'list_activity', value: { at: listActivityAt.value } })
+      return
+    }
+    if (!days) return
+    if (Date.now() - listActivityAt.value < days * DAY_MS) return
+    if (!shoppingList.value.length && !boughtLog.value.length) return
+    await resetList({ auto: true, client })
+  }
+
+  /** Clear everything on the list and the bought history (undoable). */
+  async function resetList({ auto = false, client = null } = {}) {
+    const c = client || db()
+    const snapshot = {
+      at: Date.now(),
+      auto,
+      days: Number(listSettings.value.autoResetDays) || 0,
+      needed: Object.entries(needed.value).map(([key, v]) => ({ key, name: v.name, added_at: v.addedAt })),
+      ticks: Object.keys(checkedIngredients.value).filter(k => checkedIngredients.value[k]),
+      bought: boughtLog.value.map(b => ({ id: b.id, key: b.key, name: b.name, bought_at: b.boughtAt, refs: b.refs, note: b.note || null })),
+      notes: shoppingList.value.filter(i => i.note).map(i => ({ key: i.key, note: i.note })),
+      undone: false,
+      dismissed: false,
+    }
+    const count = shoppingList.value.length
+    const run = async () => {
+      await sb(c.from('app_meta').upsert({ key: 'last_reset', value: snapshot }))   // save first
+      await sb(c.from('list_items').delete().not('key', 'is', null))
+      await sb(c.from('checked_ingredients').delete().gte('week_id', 0))
+      await sb(c.from('bought_log').delete().not('id', 'is', null))
+      for (const n of snapshot.notes) {
+        const cur = itemSettings.value[n.key] || {}
+        await sb(c.from('item_settings').upsert({ key: n.key, store_id: cur.store_id ?? null, basic: !!cur.basic, note: null }))
+      }
+      await sb(c.from('app_meta').upsert({ key: 'list_activity', value: { at: snapshot.at } }))
+    }
+    if (client) await run(); else await withSync(run)
+    needed.value = {}
+    checkedIngredients.value = {}
+    boughtLog.value = []
+    for (const n of snapshot.notes) if (itemSettings.value[n.key]) itemSettings.value[n.key].note = null
+    listActivityAt.value = snapshot.at
+    lastReset.value = snapshot
+    if (!auto) showToast(`List cleared (${count} item${count !== 1 ? 's' : ''})`, 'info')
+  }
+
+  /** Put back what the last reset cleared. */
+  async function undoReset() {
+    const r = lastReset.value
+    if (!r || r.undone) return
+    const foodIds = new Set(weeks.value.flatMap(w => Object.values(w.categories).flat().map(f => `${w.id}:${f.id}`)))
+    const ticks = r.ticks.filter(ck => foodIds.has(ck.split(':').slice(0, 2).join(':')))
+    await withSync(async () => {
+      if (r.needed.length) await sb(db().from('list_items').upsert(r.needed))
+      if (ticks.length) {
+        const rows = ticks.map(ck => { const [w, f, i] = ck.split(':').map(Number); return { week_id: w, food_id: f, ing_index: i } })
+        await sb(db().from('checked_ingredients').upsert(rows, { ignoreDuplicates: true }))
+      }
+      if (r.bought.length) await sb(db().from('bought_log').upsert(r.bought))
+      for (const n of r.notes) {
+        const cur = itemSettings.value[n.key] || {}
+        await sb(db().from('item_settings').upsert({ key: n.key, store_id: cur.store_id ?? null, basic: !!cur.basic, note: n.note }))
+      }
+      await sb(db().from('app_meta').upsert({ key: 'last_reset', value: { ...r, undone: true } }))
+    })
+    for (const n of r.needed) needed.value[n.key] = { name: n.name, addedAt: Number(n.added_at) }
+    for (const ck of ticks) checkedIngredients.value[ck] = true
+    boughtLog.value = r.bought.map(b => ({ id: b.id, key: b.key, name: b.name, boughtAt: Number(b.bought_at), refs: b.refs, note: b.note }))
+    for (const n of r.notes) {
+      itemSettings.value[n.key] = { ...(itemSettings.value[n.key] || { store_id: null, basic: false }), note: n.note }
+    }
+    lastReset.value = { ...r, undone: true }
+    touchList()
+    showToast('List restored')
+  }
+
+  function dismissReset() {
+    if (!lastReset.value) return
+    lastReset.value = { ...lastReset.value, dismissed: true }
+    withSync(() => sb(db().from('app_meta').upsert({ key: 'last_reset', value: lastReset.value })))
+  }
+
+  /** The "list was cleared" notice: shown for a day after a reset, until undone or dismissed. */
+  const resetNotice = computed(() => {
+    const r = lastReset.value
+    if (!r || r.undone || r.dismissed || Date.now() - r.at > DAY_MS) return null
+    return r
+  })
+
+  function setAutoResetDays(days) {
+    listSettings.value = { ...listSettings.value, autoResetDays: Number(days) || 0 }
+    withSync(() => sb(db().from('app_meta').upsert({ key: 'list_settings', value: listSettings.value })))
   }
 
   // ── Date helpers ───────────────────────────────────────────────────────
@@ -1143,9 +1279,12 @@ export const useMealStore = defineStore('meal', () => {
     staplesBySection, addStaple, removeStaple,
 
     // Shopping list
-    isNeeded, toggleNeeded, addToList, isOnList,
+    isNeeded, toggleNeeded, addToList, isOnList, shoppingKeys,
     shoppingList, shoppingByStore, markBought, markStoreBought,
     undoBought, recentlyBought, buildWhatsAppText,
+
+    // Reset
+    listSettings, resetList, undoReset, dismissReset, resetNotice, setAutoResetDays,
 
     // Calendar
     getDayMeals, addRecipeToDay, removeRecipeFromDay,

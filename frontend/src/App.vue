@@ -186,7 +186,9 @@ function handleAddFoodRequest({ weekId, category }) {
 .bg-atmosphere {
   position: fixed; inset: 0; pointer-events: none; z-index: 0; overflow: hidden;
 }
-.bg-orb { position: absolute; border-radius: 50%; filter: blur(80px); opacity: 0.5; }
+/* Soft glows. The radial gradients already fade out, so no blur filter: a 80px blur
+   on 600px shapes is costly for phones to repaint behind every panel and modal. */
+.bg-orb { position: absolute; border-radius: 50%; opacity: 0.5; }
 .bg-orb-1 { width:600px;height:600px; top:-200px;left:-100px; background:radial-gradient(circle,rgba(193,68,14,.07),transparent 70%); }
 .bg-orb-2 { width:500px;height:500px; bottom:-150px;right:-80px; background:radial-gradient(circle,rgba(94,140,101,.08),transparent 70%); }
 .bg-orb-3 { width:400px;height:400px; top:50%;left:50%; transform:translate(-50%,-50%); background:radial-gradient(circle,rgba(196,136,10,.05),transparent 70%); }
