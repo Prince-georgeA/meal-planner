@@ -1,6 +1,6 @@
 <template>
   <Teleport to="body">
-    <Transition name="panel">
+    <Transition name="panel" @after-enter="makeQr">
       <div v-if="open" class="settings-overlay" @click.self="$emit('close')">
         <div class="settings-drawer">
 
@@ -35,6 +35,27 @@
                 <button class="btn-cancel" @click="confirmDisconnect = false">Cancel</button>
                 <button class="btn-confirm-danger" @click="doDisconnect">Yes, disconnect</button>
               </div>
+            </div>
+          </div>
+
+          <!-- ── Section: Shopping list ── -->
+          <div class="section">
+            <p class="section-label">Shopping list</p>
+            <p class="section-desc">
+              Clear the list, ticks and bought history automatically when nothing on it has
+              changed for a while. Adding, ticking or buying anything restarts the count.
+              You can undo a clear for a day.
+            </p>
+            <div class="reset-options" role="radiogroup" aria-label="Auto-clear the list after">
+              <button
+                v-for="opt in RESET_OPTIONS"
+                :key="opt.days"
+                class="reset-opt"
+                :class="{ active: resetDays === opt.days }"
+                role="radio"
+                :aria-checked="resetDays === opt.days"
+                @click="store.setAutoResetDays(opt.days)"
+              >{{ opt.label }}</button>
             </div>
           </div>
 
@@ -103,8 +124,16 @@
 </template>
 
 <script setup>
-import { ref, computed, watch } from 'vue'
+import { ref, computed, onMounted } from 'vue'
 import { loadStoredCredentials, buildShareLink, clearCredentials, clearClient } from '../lib/supabase.js'
+import { useMealStore } from '../stores/mealStore.js'
+
+const store = useMealStore()
+const RESET_OPTIONS = [
+  { days: 0, label: 'Off' }, { days: 2, label: '2 days' }, { days: 3, label: '3 days' },
+  { days: 4, label: '4 days' }, { days: 7, label: '7 days' },
+]
+const resetDays = computed(() => Number(store.listSettings?.autoResetDays) || 0)
 
 const props = defineProps({ open: { type: Boolean, default: false } })
 const emit  = defineEmits(['close', 'disconnected'])
@@ -128,9 +157,14 @@ const shareLink = computed(() => {
   return buildShareLink(creds.value.url, creds.value.key)
 })
 
-// Generate QR when panel opens
-watch(() => props.open, async (isOpen) => {
-  if (!isOpen || qrDataUrl.value) return
+// Make the QR code ahead of time, while the app is idle, so opening Settings
+// has nothing heavy to do. (It used to download the QR library and draw the code
+// at the exact moment the drawer started sliding in, which made it stutter.)
+// If it isn't ready yet, it's made once the slide-in has finished.
+let _qrBusy = false
+async function makeQr() {
+  if (qrDataUrl.value || _qrBusy || !shareLink.value) return
+  _qrBusy = true
   try {
     const QRCode = (await import('qrcode')).default
     qrDataUrl.value = await QRCode.toDataURL(shareLink.value, {
@@ -139,6 +173,12 @@ watch(() => props.open, async (isOpen) => {
       color: { dark: '#2c2416', light: '#fff9f2' },
     })
   } catch { qrDataUrl.value = '' }
+  _qrBusy = false
+}
+
+onMounted(() => {
+  const idle = window.requestIdleCallback || ((fn) => setTimeout(fn, 2000))
+  idle(() => makeQr())
 })
 
 async function copy(text, key) {
@@ -161,11 +201,12 @@ function doDisconnect() {
 .settings-overlay {
   position: fixed;
   inset: 0;
-  background: rgba(44,36,22,0.45);
+  /* No backdrop blur: re-blurring the whole page on every frame of the fade was
+     the main cause of the lag on phones. A slightly darker dim looks the same. */
+  background: rgba(44,36,22,0.5);
   z-index: 400;
   display: flex;
   justify-content: flex-end;
-  backdrop-filter: blur(3px);
 }
 
 .settings-drawer {
@@ -394,12 +435,20 @@ function doDisconnect() {
   padding: 20px;
 }
 
+.reset-options { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 4px; }
+.reset-opt {
+  border: 1px solid var(--parchment-dark, #d9c9ae); background: #fff; color: var(--brown-mid, #7a5c3e);
+  border-radius: 16px; padding: 6px 12px; font-size: 13px; cursor: pointer; font-family: var(--font-body, inherit);
+}
+.reset-opt.active { background: var(--charcoal, #2c2416); border-color: var(--charcoal, #2c2416); color: #fff; }
+
 /* ── Slide-in transition ── */
 .panel-enter-active, .panel-leave-active {
   transition: opacity 0.25s ease;
 }
 .panel-enter-active .settings-drawer,
 .panel-leave-active .settings-drawer {
+  will-change: transform;
   transition: transform 0.28s cubic-bezier(0.4, 0, 0.2, 1);
 }
 .panel-enter-from, .panel-leave-to { opacity: 0; }

@@ -23,6 +23,17 @@
       </details>
     </section>
 
+    <!-- ── "List was cleared" notice (for a day, until undone or dismissed) ── -->
+    <div v-if="store.resetNotice" class="reset-notice" role="status">
+      <span class="reset-notice-text">
+        🔄 {{ store.resetNotice.auto
+          ? `List cleared automatically — nothing changed for ${store.resetNotice.days} days.`
+          : 'List cleared.' }}
+      </span>
+      <button class="btn btn-ghost btn-xs" @click="store.undoReset()">↩ Undo</button>
+      <button class="reset-notice-x" @click="store.dismissReset()" aria-label="Dismiss">✕</button>
+    </div>
+
     <!-- ── Shopping list ── -->
     <section class="card">
       <div class="card-head">
@@ -40,21 +51,8 @@
         >📱 WhatsApp</button>
       </div>
 
-      <!-- Quick add -->
-      <form v-if="store.restockReady" class="quick-add" @submit.prevent="quickAdd">
-        <input
-          class="form-input"
-          v-model="quickText"
-          list="item-suggestions"
-          placeholder="Add an item… (e.g. Milk)"
-          enterkeyhint="done"
-          autocomplete="off"
-        />
-        <button class="btn btn-primary" type="submit" :disabled="!quickText.trim()">Add</button>
-        <datalist id="item-suggestions">
-          <option v-for="n in suggestions" :key="n" :value="n" />
-        </datalist>
-      </form>
+      <!-- Quick add (own component: typing doesn't redraw this whole page) -->
+      <QuickAdd v-if="store.restockReady" />
 
       <!-- Empty -->
       <div v-if="!store.shoppingList.length && store.restockReady" class="list-empty">
@@ -112,6 +110,23 @@
           </li>
         </ul>
       </details>
+
+      <!-- Start fresh -->
+      <div v-if="store.restockReady && (store.shoppingList.length || store.recentlyBought.length)" class="fresh">
+        <template v-if="!confirmReset">
+          <button class="fresh-btn" @click="confirmReset = true">🔄 Start fresh</button>
+          <span class="fresh-hint">
+            {{ autoDays ? `Clears itself after ${autoDays} days with no changes` : 'Auto-clear is off' }} · ⚙️ to change
+          </span>
+        </template>
+        <div v-else class="fresh-confirm">
+          <span>Clear all {{ store.shoppingList.length }} item{{ store.shoppingList.length !== 1 ? 's' : '' }}, ticks and bought history?</span>
+          <div class="fresh-actions">
+            <button class="btn btn-ghost btn-xs" @click="confirmReset = false">Cancel</button>
+            <button class="btn btn-primary btn-xs" @click="doReset">Clear list</button>
+          </div>
+        </div>
+      </div>
     </section>
 
     <!-- ── Restock ── -->
@@ -135,19 +150,19 @@
             v-for="s in sec.items"
             :key="s.id"
             class="chip"
-            :class="{ on: !editing && store.isOnList(s.name), editing, 'has-store': editing || store.isOnList(s.name) }"
+            :class="{ on: !editing && onList.has(s.key), editing, 'has-store': editing || onList.has(s.key) }"
           >
             <button
               v-if="!editing"
               class="chip-name"
               type="button"
               @click="onChip(s)"
-            ><span v-if="store.isOnList(s.name)">✓ </span>{{ s.name }}</button>
+            ><span v-if="onList.has(s.key)">✓ </span>{{ s.name }}</button>
             <span v-else class="chip-name chip-name-static">{{ s.name }}</span>
 
             <!-- Store: shown once the item is on the list (or while editing); tap to change -->
             <StorePill
-              v-if="editing || store.isOnList(s.name)"
+              v-if="editing || onList.has(s.key)"
               class="chip-store"
               :model-value="store.storeForName(s.name)"
               :stores="store.stores"
@@ -181,30 +196,27 @@
 
 <script setup>
 import { ref, computed, nextTick } from 'vue'
-import { useMealStore, cleanIngName } from '../stores/mealStore.js'
+import { useMealStore } from '../stores/mealStore.js'
 import { loadStoredCredentials } from '../lib/supabase.js'
 import RESTOCK_SQL from '../lib/schema_restock.sql?raw'
 import StorePill from './StorePill.vue'
+import QuickAdd from './QuickAdd.vue'
 
 const store = useMealStore()
 
-const quickText = ref('')
 const editing = ref(false)
+const onList = computed(() => store.shoppingKeys)
+const confirmReset = ref(false)
+const autoDays = computed(() => Number(store.listSettings?.autoResetDays) || 0)
+async function doReset() {
+  confirmReset.value = false
+  await store.resetList()
+}
 const stapleName = ref('')
 const stapleSection = ref('')
 const editingKey = ref(null)
 const noteDraft = ref('')
 const noteInput = ref(null)
-
-const suggestions = computed(() => {
-  const set = new Set(store.staples.map(s => s.name))
-  for (const r of store.recipes) for (const ing of r.ingredients || []) set.add(cleanIngName(ing))
-  return [...set].sort((a, b) => a.localeCompare(b))
-})
-
-function quickAdd() {
-  if (store.addToList(quickText.value)) quickText.value = ''
-}
 
 function onChip(s) {
   if (store.isNeeded(s.name)) return store.toggleNeeded(s.name)
@@ -455,6 +467,28 @@ function shareWhatsApp() {
   margin-top: 6px; max-height: 220px; overflow: auto; white-space: pre;
   background: var(--cream); border: 1px solid var(--parchment); border-radius: 8px; padding: 10px; font-size: 11px;
 }
+
+/* ── Reset ── */
+.reset-notice {
+  display: flex; align-items: center; gap: 8px;
+  background: #eef4ea; border: 1px solid var(--sage-lt, #a9c4a0);
+  border-radius: var(--radius-md, 10px); padding: 10px 12px;
+  font-size: 13.5px; color: var(--charcoal);
+}
+.reset-notice-text { flex: 1; }
+.reset-notice-x { background: none; border: none; color: var(--brown-lt); cursor: pointer; font-size: 13px; padding: 4px; }
+.fresh {
+  margin-top: 16px; padding-top: 12px; border-top: 1px dashed var(--parchment-dark);
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+}
+.fresh-btn {
+  background: none; border: 1px solid var(--parchment-dark); border-radius: 16px;
+  padding: 5px 12px; font-size: 13px; color: var(--brown-mid); cursor: pointer; font-family: var(--font-body);
+}
+.fresh-btn:hover { border-color: var(--terracotta); color: var(--terracotta); }
+.fresh-hint { font-size: 11.5px; color: var(--brown-lt); }
+.fresh-confirm { width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; font-size: 13.5px; color: var(--charcoal); }
+.fresh-actions { display: flex; gap: 6px; }
 
 @media (max-width: 480px) {
   .card { padding: 14px; }
