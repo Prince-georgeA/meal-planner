@@ -30,8 +30,8 @@
         <button class="btn btn-ghost btn-clear" @click="confirmClear = true">
           ↺ Clear all
         </button>
-        <button class="btn btn-whatsapp" @click="shareWhatsApp">
-          <span>📱</span> Send via WhatsApp
+        <button class="btn btn-whatsapp" @click="$emit('open-list')">
+          <span>🛒</span> Shopping list
           <span class="wapp-count">{{ checkedCount }}</span>
         </button>
       </div>
@@ -42,11 +42,11 @@
       <div class="shopping-bar" v-if="checkedCount > 0">
         <span class="shopping-bar-icon">🛒</span>
         <span class="shopping-bar-text">
-          <strong>{{ checkedCount }}</strong> ingredient{{ checkedCount !== 1 ? 's' : '' }} selected for market day
+          <strong>{{ checkedCount }}</strong> ingredient{{ checkedCount !== 1 ? 's' : '' }} from this week {{ checkedCount !== 1 ? 'are' : 'is' }} on your shopping list
         </span>
         <div class="shopping-bar-actions">
-          <button class="btn btn-whatsapp btn-sm" @click="shareWhatsApp">
-            📱 Send to WhatsApp
+          <button class="btn btn-whatsapp btn-sm" @click="$emit('open-list')">
+            🛒 Open list
           </button>
         </div>
       </div>
@@ -69,9 +69,9 @@
       <Transition name="modal">
         <div v-if="confirmClear" class="modal-overlay" @click.self="confirmClear = false">
           <div class="modal-box" style="max-width: 360px;">
-            <h2 class="modal-title">Clear All Selections?</h2>
+            <h2 class="modal-title">Untick everything?</h2>
             <p style="font-size: 14px; color: var(--brown-mid); margin: 12px 0 24px;">
-              This will uncheck all ingredients for {{ week.label }}.
+              This takes all of {{ week.label }}'s ingredients off the shopping list.
             </p>
             <div class="modal-actions" style="justify-content: flex-end;">
               <button class="btn btn-secondary" @click="confirmClear = false">Cancel</button>
@@ -134,7 +134,7 @@ const props = defineProps({
   week: { type: Object, required: true }
 })
 
-const emit = defineEmits(['back', 'add-food'])
+const emit = defineEmits(['back', 'add-food', 'open-list'])
 
 const store = useMealStore()
 
@@ -150,11 +150,6 @@ const checkedCount = computed(() => store.getCheckedCountForWeek(props.week.id))
 function handleClear() {
   store.clearWeekSelections(props.week.id)
   confirmClear.value = false
-}
-
-function shareWhatsApp() {
-  const text = store.buildWhatsAppText(props.week.id)
-  window.open(`https://wa.me/?text=${text}`, '_blank', 'noopener')
 }
 
 function openDatesModal() {

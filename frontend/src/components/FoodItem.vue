@@ -43,40 +43,55 @@
     <Transition name="expand">
       <div v-if="expanded" class="ingredients-panel">
         <div class="ing-panel-header-row">
-          <p class="ing-panel-header">Ingredients to pick up:</p>
-          <p class="ing-store-hint">Tap pill to change store</p>
+          <p class="ing-panel-header">Tick what you need to buy:</p>
+          <p class="ing-store-hint">🏠 = always at home</p>
         </div>
         <ul class="ing-list">
           <li
-            v-for="(ing, idx) in ingredients"
-            :key="idx"
+            v-for="row in rows"
+            :key="row.idx"
             class="ing-item"
+            :class="{ 'ing-basic': row.basic }"
             role="checkbox"
-            :aria-checked="store.isIngredientChecked(weekId, food.id, idx)"
+            :aria-checked="store.isIngredientChecked(weekId, food.id, row.idx)"
           >
             <div
               class="ing-checkbox"
-              :class="{ checked: store.isIngredientChecked(weekId, food.id, idx) }"
-              @click="store.toggleIngredient(weekId, food.id, idx)"
+              :class="{ checked: store.isIngredientChecked(weekId, food.id, row.idx) }"
+              @click="store.toggleIngredient(weekId, food.id, row.idx)"
             >
-              <span v-if="store.isIngredientChecked(weekId, food.id, idx)">✓</span>
+              <span v-if="store.isIngredientChecked(weekId, food.id, row.idx)">✓</span>
             </div>
             <span
               class="ing-text"
-              :class="{ 'ing-checked': store.isIngredientChecked(weekId, food.id, idx) }"
-              @click="store.toggleIngredient(weekId, food.id, idx)"
-            >{{ ing }}</span>
+              :class="{ 'ing-checked': store.isIngredientChecked(weekId, food.id, row.idx) }"
+              @click="store.toggleIngredient(weekId, food.id, row.idx)"
+            >
+              {{ row.ing }}
+              <span
+                v-if="!store.isIngredientChecked(weekId, food.id, row.idx) && store.isOnList(row.ing)"
+                class="ing-onlist"
+                title="Already on your shopping list (from another meal or the restock list)"
+              >· on list</span>
+            </span>
             <button
               class="ing-comment-btn"
-              :class="{ 'has-comment': !!store.getIngredientComment(weekId, food.id, idx) }"
-              @click.stop="openComment(idx)"
-              title="Add a comment"
-              aria-label="Add comment"
+              :class="{ 'has-comment': !!store.getNote(row.ing) }"
+              @click.stop="openComment(row.idx)"
+              title="Add a note (e.g. 2 packets)"
+              aria-label="Add note"
             >✏️</button>
+            <button
+              class="ing-comment-btn ing-home-btn"
+              :class="{ 'is-basic': row.basic }"
+              @click.stop="store.toggleBasic(row.ing)"
+              :title="row.basic ? 'Always at home — tap to undo' : 'Mark as always at home'"
+              aria-label="Toggle always at home"
+            >🏠</button>
             <StorePill
-              :model-value="store.resolveIngStore(weekId, food.id, idx, food.recipeId)"
+              :model-value="store.storeForName(row.ing)"
               :stores="store.stores"
-              @update:model-value="id => store.setIngStore(weekId, food.id, idx, food.recipeId, id)"
+              @update:model-value="id => store.setStoreForName(row.ing, id)"
             />
           </li>
         </ul>
@@ -93,7 +108,7 @@
         <div class="modal-box comment-box">
           <div class="comment-head">
             <div>
-              <div class="comment-title">Comment</div>
+              <div class="comment-title">Note</div>
               <div class="comment-sub">{{ food.name }} · {{ activeIngredient }}</div>
             </div>
             <button class="comment-close" @click="closeComment" aria-label="Close">✕</button>
@@ -105,7 +120,7 @@
               rows="3"
               placeholder="e.g. Get ripe ones / 2 packets / low sugar…"
             />
-            <div class="comment-hint">Comments auto-remove after 2 days</div>
+            <div class="comment-hint">Shows on the shopping list · cleared once bought</div>
           </div>
           <div class="comment-actions">
             <button class="btn btn-secondary" @click="closeComment">Cancel</button>
@@ -137,6 +152,12 @@ const ingredients = computed(() => store.getFoodIngredients(props.food))
 
 const checkedCount = computed(() => store.getCheckedCountForFood(props.weekId, props.food.id))
 
+// Everyday basics (salt, oil, spices…) sink to the bottom, dimmed
+const rows = computed(() => {
+  const all = ingredients.value.map((ing, idx) => ({ ing, idx, basic: store.isBasic(ing) }))
+  return [...all.filter(r => !r.basic), ...all.filter(r => r.basic)]
+})
+
 // Ingredient comments
 const commentOpen = ref(false)
 const commentIdx = ref(null)
@@ -152,7 +173,7 @@ const canSaveComment = computed(() => commentDraft.value.trim().length > 0)
 
 function openComment(idx) {
   commentIdx.value = idx
-  commentDraft.value = store.getIngredientComment(props.weekId, props.food.id, idx) || ''
+  commentDraft.value = store.getNote(ingredients.value[idx]) || ''
   commentOpen.value = true
 }
 
@@ -164,13 +185,13 @@ function closeComment() {
 
 function saveComment() {
   if (commentIdx.value == null) return
-  store.setIngredientComment(props.weekId, props.food.id, commentIdx.value, commentDraft.value)
+  store.setNote(ingredients.value[commentIdx.value], commentDraft.value)
   closeComment()
 }
 
 function clearComment() {
   if (commentIdx.value == null) return
-  store.setIngredientComment(props.weekId, props.food.id, commentIdx.value, '')
+  store.setNote(ingredients.value[commentIdx.value], '')
   closeComment()
 }
 
@@ -190,8 +211,9 @@ function toggleAllIngredients() {
       }
     })
   } else {
-    // Check all
-    ings.forEach((_, idx) => {
+    // Check all — except "always at home" basics
+    ings.forEach((ing, idx) => {
+      if (store.isBasic(ing)) return
       if (!store.isIngredientChecked(props.weekId, props.food.id, idx)) {
         store.toggleIngredient(props.weekId, props.food.id, idx)
       }
@@ -377,9 +399,19 @@ function handleRemove() {
   cursor: pointer;
 }
 .ing-checked {
-  text-decoration: line-through;
-  color: var(--brown-lt);
+  color: var(--sage);
+  font-weight: 600;
 }
+.ing-onlist {
+  font-size: 11px;
+  color: var(--sage);
+  font-weight: 500;
+  white-space: nowrap;
+}
+.ing-basic .ing-text { color: var(--brown-lt); }
+.ing-basic .ing-checkbox { opacity: 0.6; }
+.ing-home-btn { opacity: 0.35; filter: grayscale(1); }
+.ing-home-btn.is-basic { opacity: 1; filter: none; background: var(--mustard-bg); }
 
 .ing-comment-btn {
   background: none;
