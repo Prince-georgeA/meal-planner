@@ -777,6 +777,8 @@ export const useMealStore = defineStore('meal', () => {
   }
 
   // ── Staples (the "Running low?" buttons) ───────────────────────────────
+  const sectionOrder = ref([])   // category names in the order you arranged them (app_meta.section_order)
+
   const staplesBySection = computed(() => {
     const out = []
     for (const s of staples.value) {
@@ -785,8 +787,65 @@ export const useMealStore = defineStore('meal', () => {
       if (!g) { g = { section: sec, items: [] }; out.push(g) }
       g.items.push(s)
     }
+    // Arranged categories first, in your order; new ones after, as they appeared
+    const rank = (name) => { const i = sectionOrder.value.indexOf(name); return i < 0 ? Infinity : i }
     return out
+      .map((g, i) => ({ g, i }))
+      .sort((a, b) => rank(a.g.section) - rank(b.g.section) || a.i - b.i)
+      .map(x => x.g)
   })
+
+  function _saveSectionOrder(names) {
+    sectionOrder.value = names
+    withSync(() => sb(db().from('app_meta').upsert({ key: 'section_order', value: { names } })))
+  }
+
+  /** Move a category up (-1) or down (+1). */
+  function moveSection(name, dir) {
+    const names = staplesBySection.value.map(g => g.section)
+    const i = names.indexOf(name)
+    const j = i + dir
+    if (i < 0 || j < 0 || j >= names.length) return
+    ;[names[i], names[j]] = [names[j], names[i]]
+    _saveSectionOrder(names)
+  }
+
+  /** Rename a category. Renaming onto an existing category merges the two. */
+  function renameSection(oldName, newName) {
+    const to = (newName || '').trim()
+    if (!to || to === oldName) return false
+    const merging = staplesBySection.value.some(g => g.section === to)
+    for (const st of staples.value) if ((st.section || 'Other') === oldName) st.section = to
+    withSync(() => sb(db().from('staples').update({ section: to }).eq('section', oldName)))
+    const names = staplesBySection.value.map(g => g.section)
+    _saveSectionOrder(names)
+    showToast(merging ? `Moved ${oldName} into ${to}` : `Renamed to ${to}`)
+    return true
+  }
+
+  /** Delete a category and the items in it (items already on the shopping list stay there). */
+  function deleteSection(name) {
+    const count = staples.value.filter(st => (st.section || 'Other') === name).length
+    staples.value = staples.value.filter(st => (st.section || 'Other') !== name)
+    withSync(() => sb(db().from('staples').delete().eq('section', name)))
+    _saveSectionOrder(sectionOrder.value.filter(n => n !== name))
+    showToast(`Deleted ${name} (${count} item${count !== 1 ? 's' : ''})`, 'info')
+  }
+
+  // ── Shopping list notes (one shared note at the bottom of the list) ──
+  const listNotes = ref('')
+  let _notesTimer = null
+  let _notesEditingUntil = 0
+
+  function setListNotes(text) {
+    listNotes.value = text
+    _notesEditingUntil = Date.now() + 4000      // don't let a background refresh overwrite what you're typing
+    touchList()
+    clearTimeout(_notesTimer)
+    _notesTimer = setTimeout(() => {
+      withSync(() => sb(db().from('app_meta').upsert({ key: 'list_notes', value: { text: listNotes.value } })))
+    }, 800)
+  }
 
   function addStaple(name, section) {
     if (!restockReady.value) return null
@@ -972,6 +1031,7 @@ export const useMealStore = defineStore('meal', () => {
       }
       msg += '\n'
     }
+    if (listNotes.value.trim()) msg += `📝 *Notes*\n${listNotes.value.trim()}\n\n`
     msg += `_Sent from MealPlanner_ 🥘`
     return encodeURIComponent(msg)
   }
@@ -988,12 +1048,14 @@ export const useMealStore = defineStore('meal', () => {
 
   async function loadResetMeta(client) {
     const { data, error } = await client.from('app_meta').select('*')
-      .in('key', ['list_settings', 'list_activity', 'last_reset'])
+      .in('key', ['list_settings', 'list_activity', 'last_reset', 'section_order', 'list_notes'])
     if (error) throw error
     const get = k => data.find(m => m.key === k)?.value
     listSettings.value   = { autoResetDays: 4, ...(get('list_settings') || {}) }
     listActivityAt.value = Number(get('list_activity')?.at || 0)
     lastReset.value      = get('last_reset') || null
+    sectionOrder.value   = get('section_order')?.names || []
+    if (Date.now() > _notesEditingUntil) listNotes.value = get('list_notes')?.text || ''
   }
 
   /** Note that the list changed (saved at most every couple of seconds). */
@@ -1015,7 +1077,7 @@ export const useMealStore = defineStore('meal', () => {
     }
     if (!days) return
     if (Date.now() - listActivityAt.value < days * DAY_MS) return
-    if (!shoppingList.value.length && !boughtLog.value.length) return
+    if (!shoppingList.value.length && !boughtLog.value.length && !listNotes.value.trim()) return
     await resetList({ auto: true, client })
   }
 
@@ -1030,6 +1092,7 @@ export const useMealStore = defineStore('meal', () => {
       ticks: Object.keys(checkedIngredients.value).filter(k => checkedIngredients.value[k]),
       bought: boughtLog.value.map(b => ({ id: b.id, key: b.key, name: b.name, bought_at: b.boughtAt, refs: b.refs, note: b.note || null })),
       notes: shoppingList.value.filter(i => i.note).map(i => ({ key: i.key, note: i.note })),
+      listNotes: listNotes.value,
       undone: false,
       dismissed: false,
     }
@@ -1043,12 +1106,14 @@ export const useMealStore = defineStore('meal', () => {
         const cur = itemSettings.value[n.key] || {}
         await sb(c.from('item_settings').upsert({ key: n.key, store_id: cur.store_id ?? null, basic: !!cur.basic, note: null }))
       }
+      await sb(c.from('app_meta').upsert({ key: 'list_notes', value: { text: '' } }))
       await sb(c.from('app_meta').upsert({ key: 'list_activity', value: { at: snapshot.at } }))
     }
     if (client) await run(); else await withSync(run)
     needed.value = {}
     checkedIngredients.value = {}
     boughtLog.value = []
+    listNotes.value = ''
     for (const n of snapshot.notes) if (itemSettings.value[n.key]) itemSettings.value[n.key].note = null
     listActivityAt.value = snapshot.at
     lastReset.value = snapshot
@@ -1072,8 +1137,10 @@ export const useMealStore = defineStore('meal', () => {
         const cur = itemSettings.value[n.key] || {}
         await sb(db().from('item_settings').upsert({ key: n.key, store_id: cur.store_id ?? null, basic: !!cur.basic, note: n.note }))
       }
+      if (r.listNotes) await sb(db().from('app_meta').upsert({ key: 'list_notes', value: { text: r.listNotes } }))
       await sb(db().from('app_meta').upsert({ key: 'last_reset', value: { ...r, undone: true } }))
     })
+    if (r.listNotes) listNotes.value = r.listNotes
     for (const n of r.needed) needed.value[n.key] = { name: n.name, addedAt: Number(n.added_at) }
     for (const ck of ticks) checkedIngredients.value[ck] = true
     boughtLog.value = r.bought.map(b => ({ id: b.id, key: b.key, name: b.name, boughtAt: Number(b.bought_at), refs: b.refs, note: b.note }))
@@ -1277,6 +1344,8 @@ export const useMealStore = defineStore('meal', () => {
 
     // Staples (Running low)
     staplesBySection, addStaple, removeStaple,
+    moveSection, renameSection, deleteSection,
+    listNotes, setListNotes,
 
     // Shopping list
     isNeeded, toggleNeeded, addToList, isOnList, shoppingKeys,
