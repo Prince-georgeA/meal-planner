@@ -222,6 +222,17 @@
               @update:model-value="id => store.setStoreForName(s.name, id)"
             />
 
+            <!-- Note: shown once the item is on the list; tap to add or change -->
+            <button
+              v-if="!editing && onList.has(s.key)"
+              class="chip-note"
+              :class="{ 'has-note': !!store.getNote(s.name), active: noteFor === s.key }"
+              type="button"
+              @click="openChipNote(s)"
+              :aria-label="store.getNote(s.name) ? `Note for ${s.name}: ${store.getNote(s.name)}` : `Add a note for ${s.name}`"
+              :title="store.getNote(s.name) || 'Add a note (e.g. 12, 2 kg)'"
+            >📝<span v-if="store.getNote(s.name)" class="chip-note-text">{{ store.getNote(s.name) }}</span></button>
+
             <button
               v-if="editing"
               class="chip-remove"
@@ -232,6 +243,29 @@
             >✕</button>
           </div>
         </div>
+
+        <!-- Note box for the item tapped above (opens under its category) -->
+        <form
+          v-if="!editing && noteForItem && sec.items.some(i => i.key === noteFor)"
+          class="chip-note-edit"
+          @submit.prevent="saveChipNote"
+        >
+          <label class="chip-note-label" :for="`chip-note-${noteFor}`">📝 Note for <strong>{{ noteForItem.name }}</strong></label>
+          <div class="chip-note-row">
+            <input
+              :id="`chip-note-${noteFor}`"
+              ref="chipNoteInput"
+              class="form-input"
+              v-model="chipNoteDraft"
+              placeholder="e.g. 12, 2 kg, ripe ones"
+              enterkeyhint="done"
+              autocomplete="off"
+              @keydown.esc="noteFor = null"
+              @blur="saveChipNote"
+            />
+            <button class="btn btn-primary btn-xs" type="submit" @mousedown.prevent>Save</button>
+          </div>
+        </form>
       </div>
 
       <form v-if="editing" class="staple-add" @submit.prevent="addStaple">
@@ -309,8 +343,36 @@ const editingKey = ref(null)
 const noteDraft = ref('')
 const noteInput = ref(null)
 
+// ── Notes from the Running low buttons ──
+const noteFor = ref(null)          // key of the item whose note box is open
+const chipNoteDraft = ref('')
+const chipNoteInput = ref(null)
+const noteForItem = computed(() => store.staples.find(s => s.key === noteFor.value) || null)
+async function openChipNote(s) {
+  if (noteFor.value === s.key) { saveChipNote(); return }
+  noteFor.value = s.key
+  chipNoteDraft.value = store.getNote(s.name)
+  await nextTick()
+  const el = Array.isArray(chipNoteInput.value) ? chipNoteInput.value[0] : chipNoteInput.value
+  el?.focus()
+}
+function saveChipNote() {
+  const item = noteForItem.value
+  if (!item) return
+  if ((chipNoteDraft.value || '').trim() !== store.getNote(item.name)) store.setNote(item.name, chipNoteDraft.value)
+  noteFor.value = null
+}
+
 function onChip(s) {
-  if (store.isNeeded(s.name)) return store.toggleNeeded(s.name)
+  if (store.isNeeded(s.name)) {
+    store.toggleNeeded(s.name)
+    // Taken off the list → its note goes too (unless a meal still needs it)
+    if (!store.shoppingKeys.has(s.key)) {
+      if (store.getNote(s.name)) store.setNote(s.name, '')
+      if (noteFor.value === s.key) noteFor.value = null
+    }
+    return
+  }
   if (store.isOnList(s.name)) {
     store.showToast(`${s.name} is already on the list (from a meal)`, 'info')
     return
@@ -517,6 +579,26 @@ function shareWhatsApp() {
 .btn-danger { background: var(--terracotta, #c4552e); color: #fff; border: none; }
 .section-editing { padding: 8px 0; border-top: 1px dashed var(--parchment); }
 .section-editing:first-of-type { border-top: none; }
+
+/* Note on a Running low button */
+.chip-note {
+  display: inline-flex; align-items: center; gap: 3px;
+  max-width: 120px;
+  background: #fff; border: 1px solid var(--parchment-dark); border-radius: 12px;
+  padding: 2px 7px; margin-left: 3px; min-height: 22px;
+  font-size: 11px; color: var(--brown-mid); cursor: pointer; font-family: var(--font-body);
+}
+.chip-note:not(.has-note) { opacity: 0.6; }
+.chip-note.has-note { background: #fff6e8; border-color: var(--terracotta); color: var(--terracotta); }
+.chip-note.active { outline: 2px solid var(--sage); outline-offset: 1px; }
+.chip-note-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.chip-note-edit {
+  margin-top: 8px; padding: 10px; background: var(--cream);
+  border: 1px solid var(--parchment); border-radius: var(--radius-md, 10px);
+}
+.chip-note-label { display: block; font-size: 12.5px; color: var(--brown-mid); margin-bottom: 6px; }
+.chip-note-row { display: flex; gap: 8px; align-items: center; }
+.chip-note-row .form-input { flex: 1; padding: 8px 12px; }
 
 /* Notes */
 .notes { margin-top: 16px; }
