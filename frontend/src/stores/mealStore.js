@@ -787,6 +787,8 @@ export const useMealStore = defineStore('meal', () => {
       if (!g) { g = { section: sec, items: [] }; out.push(g) }
       g.items.push(s)
     }
+    // Items A–Z within each category
+    for (const g of out) g.items.sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }))
     // Arranged categories first, in your order; new ones after, as they appeared
     const rank = (name) => { const i = sectionOrder.value.indexOf(name); return i < 0 ? Infinity : i }
     return out

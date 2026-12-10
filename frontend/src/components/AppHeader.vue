@@ -18,7 +18,7 @@
 
       <!-- Actions -->
       <div class="header-actions">
-        <button class="btn-add-recipe" @click="$emit('add-recipe')" aria-label="Add recipe to library">
+        <button v-if="showAddRecipe" class="btn-add-recipe" @click="$emit('add-recipe')" aria-label="Add recipe to library">
           <span class="btn-icon">＋</span>
           <span class="btn-text">Add Recipe</span>
         </button>
@@ -38,6 +38,8 @@
 defineProps({
   inWeek:     { type: Boolean, default: false },
   weekLabel:  { type: String,  default: '' },
+  // Add Recipe belongs to the Meals & recipes tab, so it's hidden on the Shopping list
+  showAddRecipe: { type: Boolean, default: true },
 })
 
 defineEmits(['add-recipe', 'go-home', 'manage-stores', 'open-settings'])

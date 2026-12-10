@@ -27,6 +27,7 @@
         @open-settings="showSettings = true"
         :in-week="currentView === 'week'"
         :week-label="activeWeek?.label"
+        :show-add-recipe="currentView !== 'list'"
       />
 
       <!-- Tabs -->
