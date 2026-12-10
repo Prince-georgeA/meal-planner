@@ -266,3 +266,16 @@ body {
 .pill-lunch     { background: #e8f5e9; color: #2a6e30; }
 .pill-dinner    { background: #e8eaf6; color: #283593; }
 .pill-snacks    { background: #fce4ec; color: #880e4f; }
+
+/* ── No zooming when you tap into a box on a phone ──────────────────────────
+   Phones (iPhone Safari especially) zoom the page in whenever you tap into a
+   text box whose text is smaller than 16px, and leave it zoomed. On touch
+   screens and phone-sized windows every text box uses 16px, so that never
+   happens. Pinch-zoom still works. */
+@media (pointer: coarse), (max-width: 768px) {
+  input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="color"]),
+  textarea,
+  select {
+    font-size: 16px !important;
+  }
+}
