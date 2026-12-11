@@ -203,14 +203,15 @@
             v-for="s in sec.items"
             :key="s.id"
             class="chip"
-            :class="{ on: !editing && onList.has(s.key), editing, 'has-store': editing || onList.has(s.key), 'note-open': noteFor === s.key }"
+            :class="{ on: !editing && onList.has(s.key), editing, 'has-store': editing || onList.has(s.key) }"
           >
+            <!-- Tap the name: on the list / off the list -->
             <button
               v-if="!editing"
               class="chip-name"
               type="button"
-              @click="onChipTap(s, $event)"
-              :aria-expanded="noteFor === s.key"
+              @click="onChipTap(s)"
+              :aria-pressed="onList.has(s.key)"
             ><span v-if="onList.has(s.key)">✓ </span>{{ s.name }}</button>
             <span v-else class="chip-name chip-name-static">{{ s.name }}</span>
 
@@ -223,14 +224,25 @@
               @update:model-value="id => store.setStoreForName(s.name, id)"
             />
 
-            <!-- The note, once there is one (tapping it opens the note box too) -->
-            <button
-              v-if="!editing && onList.has(s.key) && store.getNote(s.name)"
-              class="chip-note has-note"
-              type="button"
-              @click="onChipTap(s, $event)"
-              :aria-label="`Note for ${s.name}: ${store.getNote(s.name)}`"
-            >📝<span class="chip-note-text">{{ store.getNote(s.name) }}</span></button>
+            <!-- Note: a small box right inside the item. Tap it only if you want a note;
+                 it saves by itself (Enter, or tapping anywhere else) — nothing to close. -->
+            <input
+              v-if="!editing && onList.has(s.key)"
+              class="chip-note-input"
+              :class="{ 'has-note': !!(noteDrafts[s.key] ?? store.getNote(s.name)) }"
+              :value="noteDrafts[s.key] ?? store.getNote(s.name)"
+              :size="noteSize(s)"
+              placeholder="＋ note"
+              enterkeyhint="done"
+              autocomplete="off"
+              autocapitalize="off"
+              spellcheck="false"
+              :aria-label="`Note for ${s.name}`"
+              @input="e => { noteDrafts[s.key] = e.target.value }"
+              @keydown.enter.prevent="e => e.target.blur()"
+              @keydown.esc="e => { delete noteDrafts[s.key]; e.target.blur() }"
+              @blur="saveInlineNote(s)"
+            />
 
             <button
               v-if="editing"
@@ -240,45 +252,8 @@
               :aria-label="`Remove ${s.name}`"
               title="Remove from this list"
             >✕</button>
-
-            <!-- Note box: opens right under the item you tapped -->
-            <form
-              v-if="!editing && noteFor === s.key"
-              class="chip-pop"
-              :style="{ left: `${popLeft}px`, width: `${popWidth}px`, '--arrow-left': `${arrowLeft}px` }"
-              @submit.prevent="closeChipNote"
-              @mousedown="keepFocus"
-            >
-              <div class="chip-pop-head">
-                <span>📝 Note for <strong>{{ s.name }}</strong></span>
-                <span v-if="!store.isNeeded(s.name)" class="chip-pop-from">on the list from a meal</span>
-              </div>
-              <input
-                ref="chipNoteInput"
-                class="form-input"
-                v-model="chipNoteDraft"
-                placeholder="Optional — e.g. 12, 2 kg, ripe ones"
-                enterkeyhint="done"
-                autocomplete="off"
-                :aria-label="`Note for ${s.name}`"
-                @keydown.esc.prevent="closeChipNote"
-                @blur="onChipNoteBlur"
-              />
-              <div class="chip-pop-actions">
-                <button
-                  v-if="store.isNeeded(s.name)"
-                  type="button"
-                  class="chip-pop-remove"
-                  @click="removeChip(s)"
-                >✕ Take off list</button>
-                <button type="submit" class="btn btn-primary btn-xs">Done</button>
-              </div>
-            </form>
           </div>
         </div>
-        <!-- iPhones only raise the keyboard if focus happens during the tap itself:
-             focus this hidden box straight away, then hand focus to the note box -->
-        <input v-if="si === 0" ref="focusBridge" class="focus-bridge" tabindex="-1" aria-hidden="true" />
       </div>
 
       <form v-if="editing" class="staple-add" @submit.prevent="addStaple">
@@ -295,7 +270,7 @@
 </template>
 
 <script setup>
-import { ref, computed, nextTick, watch, onMounted, onBeforeUnmount } from 'vue'
+import { ref, reactive, computed, nextTick, watch, onMounted } from 'vue'
 import { useMealStore } from '../stores/mealStore.js'
 import { loadStoredCredentials } from '../lib/supabase.js'
 import RESTOCK_SQL from '../lib/schema_restock.sql?raw'
@@ -356,102 +331,36 @@ const editingKey = ref(null)
 const noteDraft = ref('')
 const noteInput = ref(null)
 
-// ── Running low: tap an item → it goes on the list and its note box opens beside it ──
-const noteFor = ref(null)          // key of the item whose note box is open
-const chipNoteDraft = ref('')
-const chipNoteInput = ref(null)
-const focusBridge = ref(null)
-const popLeft = ref(0)
-const popWidth = ref(280)
-const arrowLeft = ref(22)
-let _lastClosed = { key: null, at: 0 }
+// ── Running low: tap the name to add/remove; type a note in the small box beside it ──
+const noteDrafts = reactive({})    // { key: text being typed } until it's saved
 
-const _el = (r) => (Array.isArray(r.value) ? r.value[0] : r.value)
-
-/** Keep the note box under the item but inside the card. */
-function placePopover(chipEl) {
-  const box = chipEl.closest('.chips') || chipEl.parentElement
-  const c = chipEl.getBoundingClientRect()
-  const b = box.getBoundingClientRect()
-  const w = Math.min(290, b.width)
-  const rel = c.left - b.left
-  const left = Math.max(0, Math.min(rel, b.width - w))
-  popWidth.value = w
-  popLeft.value = left - rel
-  // point the little arrow at the item, even when the box had to shift to fit
-  arrowLeft.value = Math.max(12, Math.min(rel - left + Math.min(22, c.width / 2 - 5), w - 24))
+/** Box width follows the text (in characters), within limits. */
+function noteSize(s) {
+  const text = noteDrafts[s.key] ?? store.getNote(s.name) ?? ''
+  return Math.min(16, Math.max(6, text.length + 1))
 }
 
-// While a note box is open, keep it lined up with its item if the layout shifts
-let _openChip = null
-let _layoutWatch = null
-function watchLayout(chipEl) {
-  stopLayoutWatch()
-  _openChip = chipEl
-  if (typeof ResizeObserver === 'undefined') return
-  _layoutWatch = new ResizeObserver(() => { if (_openChip?.isConnected) placePopover(_openChip) })
-  _layoutWatch.observe(chipEl, { box: 'border-box' })
-  _layoutWatch.observe(chipEl.closest('.chips') || chipEl.parentElement)
+function saveInlineNote(s) {
+  const draft = noteDrafts[s.key]
+  if (draft === undefined) return
+  delete noteDrafts[s.key]
+  if (draft.trim() !== store.getNote(s.name)) store.setNote(s.name, draft)
 }
 
-/** For the first half-second, re-check every frame (fonts, store tag, wrapping settling). */
-function settlePopover(chipEl) {
-  const until = performance.now() + 500
-  const step = () => {
-    if (_openChip !== chipEl || !chipEl.isConnected) return
-    placePopover(chipEl)
-    if (performance.now() < until) requestAnimationFrame(step)
+function onChipTap(s) {
+  if (store.isNeeded(s.name)) {
+    // Take it off the list — its note goes too (unless a meal still needs the item)
+    store.toggleNeeded(s.name)
+    delete noteDrafts[s.key]
+    if (!store.shoppingKeys.has(s.key) && store.getNote(s.name)) store.setNote(s.name, '')
+    return
   }
-  requestAnimationFrame(step)
-}
-function stopLayoutWatch() {
-  _layoutWatch?.disconnect()
-  _layoutWatch = null
-  _openChip = null
-}
-watch(noteFor, (key) => { if (!key) stopLayoutWatch() })
-onBeforeUnmount(stopLayoutWatch)
-
-async function onChipTap(s, e) {
-  // Tapping the item whose box just closed (by this same tap) only closes it
-  if (_lastClosed.key === s.key && Date.now() - _lastClosed.at < 400) return
-  const chipEl = e.currentTarget.closest('.chip')
-  _el(focusBridge)?.focus({ preventScroll: true })   // must happen during the tap (iPhone keyboard)
-  if (!onList.value.has(s.key)) store.toggleNeeded(s.name)
-  noteFor.value = s.key
-  chipNoteDraft.value = store.getNote(s.name)
-  // Measure only AFTER the page has updated: selecting adds the store tag, the
-  // item gets wider and can jump to the next row. Measuring before that put the
-  // box where the item used to be.
-  await nextTick()
-  placePopover(chipEl)
-  watchLayout(chipEl)
-  settlePopover(chipEl)
-  _el(chipNoteInput)?.focus()
-}
-
-function closeChipNote() {
-  const item = store.staples.find(x => x.key === noteFor.value)
-  if (item && (chipNoteDraft.value || '').trim() !== store.getNote(item.name)) store.setNote(item.name, chipNoteDraft.value)
-  _lastClosed = { key: noteFor.value, at: Date.now() }
-  noteFor.value = null
-}
-
-function onChipNoteBlur() {
-  if (noteFor.value) closeChipNote()
-}
-
-/** Taps inside the box (but not in the text field) shouldn't close it. */
-function keepFocus(e) {
-  if (e.target.tagName !== 'INPUT') e.preventDefault()
-}
-
-function removeChip(s) {
-  noteFor.value = null
-  _lastClosed = { key: s.key, at: Date.now() }
+  if (onList.value.has(s.key)) {
+    const from = store.shoppingList.find(i => i.key === s.key)?.from || []
+    store.showToast(`${s.name} is on the list for ${from.join(', ') || 'a meal'} — untick it there to remove it`, 'info')
+    return
+  }
   store.toggleNeeded(s.name)
-  // Taken off the list → its note goes too (unless a meal still needs it)
-  if (!store.shoppingKeys.has(s.key) && store.getNote(s.name)) store.setNote(s.name, '')
 }
 
 function addStaple() {
@@ -654,53 +563,24 @@ function shareWhatsApp() {
 .section-editing { padding: 8px 0; border-top: 1px dashed var(--parchment); }
 .section-editing:first-of-type { border-top: none; }
 
-/* Note on a Running low button */
-.chip { position: relative; }
-.chip.note-open { z-index: 30; }
-.chip-note {
-  display: inline-flex; align-items: center; gap: 3px;
-  max-width: 120px;
-  background: #fff6e8; border: 1px solid var(--terracotta); border-radius: 12px;
-  padding: 2px 7px; margin-left: 3px; min-height: 22px;
-  font-size: 11px; color: var(--terracotta); cursor: pointer; font-family: var(--font-body);
-}
-.chip-note-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-
-/* The note box that opens under a tapped item */
-.chip-pop {
-  position: absolute;
-  top: calc(100% + 6px);
-  z-index: 40;
-  background: #fff;
-  border: 1px solid var(--parchment-dark);
+/* Note box inside a Running low item */
+.chip-note-input {
+  margin-left: 3px;
+  min-height: 26px;
+  padding: 2px 9px;
+  border: 1px dashed var(--parchment-dark);
   border-radius: 12px;
-  box-shadow: 0 10px 28px rgba(44, 36, 22, 0.18);
-  padding: 10px;
-  cursor: default;
+  background: #fff;
+  color: var(--terracotta);
+  font-family: var(--font-body);
+  font-size: 12.5px;            /* 16px on phones (see style.css) so they don't zoom */
+  max-width: 11.5em;
+  text-overflow: ellipsis;
+  outline: none;
 }
-.chip-pop::before {           /* little pointer up to the item */
-  content: '';
-  position: absolute; top: -6px; left: var(--arrow-left, 22px);
-  width: 10px; height: 10px; background: #fff;
-  border-left: 1px solid var(--parchment-dark); border-top: 1px solid var(--parchment-dark);
-  transform: rotate(45deg);
-}
-.chip-pop-head {
-  display: flex; justify-content: space-between; align-items: baseline; gap: 8px;
-  font-size: 12.5px; color: var(--brown-mid); margin-bottom: 7px;
-}
-.chip-pop-from { font-size: 11px; color: var(--sage); white-space: nowrap; }
-.chip-pop .form-input { padding: 8px 12px; }
-.chip-pop-actions { display: flex; align-items: center; justify-content: space-between; margin-top: 8px; gap: 8px; }
-.chip-pop-actions .btn { margin-left: auto; }
-.chip-pop-remove {
-  background: none; border: none; padding: 4px 2px; cursor: pointer;
-  font-size: 12.5px; color: var(--terracotta); font-family: var(--font-body);
-}
-.focus-bridge {
-  position: fixed; top: 0; left: 0; width: 1px; height: 1px;
-  opacity: 0; pointer-events: none; font-size: 16px; border: 0; padding: 0;
-}
+.chip-note-input::placeholder { color: var(--brown-lt); opacity: 0.8; }
+.chip-note-input.has-note { border-style: solid; border-color: var(--terracotta); background: #fff6e8; }
+.chip-note-input:focus { border-style: solid; border-color: var(--sage); box-shadow: 0 0 0 2px rgba(122, 154, 110, 0.25); }
 
 /* Notes */
 .notes { margin-top: 16px; }
