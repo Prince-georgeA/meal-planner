@@ -273,7 +273,7 @@ body {
    screens and phone-sized windows every text box uses 16px, so that never
    happens. Pinch-zoom still works. */
 @media (pointer: coarse), (max-width: 768px) {
-  input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="color"]),
+  input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="color"]):not(.chip-note-input),
   textarea,
   select {
     font-size: 16px !important;

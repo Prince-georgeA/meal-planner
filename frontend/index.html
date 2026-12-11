@@ -3,6 +3,18 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <script>
+      // iPhones/iPads zoom in when you tap a text box whose text is under 16px, and stay
+      // zoomed. On iOS only, this setting stops that (pinch-to-zoom still works there).
+      // Android doesn't do that zoom, and there the setting would block pinch-zoom.
+      (function () {
+        var iOS = /iP(hone|od|ad)/.test(navigator.userAgent) ||
+                  (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1)
+        if (!iOS) return
+        var m = document.querySelector('meta[name="viewport"]')
+        if (m && m.content.indexOf('maximum-scale') < 0) m.content += ', maximum-scale=1'
+      })()
+    </script>
     <meta name="description" content="Week-by-week meal planner — plan meals, track ingredients, share shopping lists" />
 
     <!-- ── PWA / Home Screen ── -->

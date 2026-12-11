@@ -226,23 +226,30 @@
 
             <!-- Note: a small box right inside the item. Tap it only if you want a note;
                  it saves by itself (Enter, or tapping anywhere else) — nothing to close. -->
-            <input
+            <!-- The wrapper sizes itself to the text, so the box is exactly as wide as
+                 what's typed (no blank space after it) -->
+            <span
               v-if="!editing && onList.has(s.key)"
-              class="chip-note-input"
+              class="chip-note-fit"
               :class="{ 'has-note': !!(noteDrafts[s.key] ?? store.getNote(s.name)) }"
-              :value="noteDrafts[s.key] ?? store.getNote(s.name)"
-              :size="noteSize(s)"
-              placeholder="＋ note"
-              enterkeyhint="done"
-              autocomplete="off"
-              autocapitalize="off"
-              spellcheck="false"
-              :aria-label="`Note for ${s.name}`"
-              @input="e => { noteDrafts[s.key] = e.target.value }"
-              @keydown.enter.prevent="e => e.target.blur()"
-              @keydown.esc="e => { delete noteDrafts[s.key]; e.target.blur() }"
-              @blur="saveInlineNote(s)"
-            />
+              :data-text="(noteDrafts[s.key] ?? store.getNote(s.name)) || '＋ note'"
+            >
+              <input
+                class="chip-note-input"
+                size="1"
+                :value="noteDrafts[s.key] ?? store.getNote(s.name)"
+                placeholder="＋ note"
+                enterkeyhint="done"
+                autocomplete="off"
+                autocapitalize="off"
+                spellcheck="false"
+                :aria-label="`Note for ${s.name}`"
+                @input="e => { noteDrafts[s.key] = e.target.value }"
+                @keydown.enter.prevent="e => e.target.blur()"
+                @keydown.esc="e => { delete noteDrafts[s.key]; e.target.blur() }"
+                @blur="saveInlineNote(s)"
+              />
+            </span>
 
             <button
               v-if="editing"
@@ -333,12 +340,6 @@ const noteInput = ref(null)
 
 // ── Running low: tap the name to add/remove; type a note in the small box beside it ──
 const noteDrafts = reactive({})    // { key: text being typed } until it's saved
-
-/** Box width follows the text (in characters), within limits. */
-function noteSize(s) {
-  const text = noteDrafts[s.key] ?? store.getNote(s.name) ?? ''
-  return Math.min(16, Math.max(6, text.length + 1))
-}
 
 function saveInlineNote(s) {
   const draft = noteDrafts[s.key]
@@ -563,24 +564,46 @@ function shareWhatsApp() {
 .section-editing { padding: 8px 0; border-top: 1px dashed var(--parchment); }
 .section-editing:first-of-type { border-top: none; }
 
-/* Note box inside a Running low item */
-.chip-note-input {
+/* Note box inside a Running low item.
+   .chip-note-fit is a 1-cell grid holding the input and an invisible copy of its
+   text; the copy sets the width, so the box hugs the text exactly. */
+.chip-note-fit {
+  display: inline-grid;
   margin-left: 3px;
-  min-height: 26px;
-  padding: 2px 9px;
+  max-width: 11.5em;
+  min-width: 0;
   border: 1px dashed var(--parchment-dark);
   border-radius: 12px;
   background: #fff;
-  color: var(--terracotta);
   font-family: var(--font-body);
-  font-size: 12.5px;            /* 16px on phones (see style.css) so they don't zoom */
-  max-width: 11.5em;
-  text-overflow: ellipsis;
+  font-size: 13.5px;              /* same as the item names */
+}
+.chip-note-fit::after,
+.chip-note-input {
+  grid-area: 1 / 1;
+  padding: 3px 9px;
+  font: inherit;
+  line-height: 20px;
+}
+.chip-note-fit::after {
+  content: attr(data-text);
+  visibility: hidden;
+  white-space: pre;
+  padding-right: 11px;            /* just room for the cursor */
+  overflow: hidden;
+}
+.chip-note-input {
+  width: 100%;
+  min-width: 0;
+  border: none;
+  background: transparent;
+  color: var(--terracotta);
   outline: none;
+  text-overflow: ellipsis;
 }
 .chip-note-input::placeholder { color: var(--brown-lt); opacity: 0.8; }
-.chip-note-input.has-note { border-style: solid; border-color: var(--terracotta); background: #fff6e8; }
-.chip-note-input:focus { border-style: solid; border-color: var(--sage); box-shadow: 0 0 0 2px rgba(122, 154, 110, 0.25); }
+.chip-note-fit.has-note { border-style: solid; border-color: var(--terracotta); background: #fff6e8; }
+.chip-note-fit:focus-within { border-style: solid; border-color: var(--sage); box-shadow: 0 0 0 2px rgba(122, 154, 110, 0.25); }
 
 /* Notes */
 .notes { margin-top: 16px; }
