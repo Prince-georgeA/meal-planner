@@ -295,7 +295,7 @@
 </template>
 
 <script setup>
-import { ref, computed, nextTick, watch, onMounted } from 'vue'
+import { ref, computed, nextTick, watch, onMounted, onBeforeUnmount } from 'vue'
 import { useMealStore } from '../stores/mealStore.js'
 import { loadStoredCredentials } from '../lib/supabase.js'
 import RESTOCK_SQL from '../lib/schema_restock.sql?raw'
@@ -382,6 +382,36 @@ function placePopover(chipEl) {
   arrowLeft.value = Math.max(12, Math.min(rel - left + Math.min(22, c.width / 2 - 5), w - 24))
 }
 
+// While a note box is open, keep it lined up with its item if the layout shifts
+let _openChip = null
+let _layoutWatch = null
+function watchLayout(chipEl) {
+  stopLayoutWatch()
+  _openChip = chipEl
+  if (typeof ResizeObserver === 'undefined') return
+  _layoutWatch = new ResizeObserver(() => { if (_openChip?.isConnected) placePopover(_openChip) })
+  _layoutWatch.observe(chipEl, { box: 'border-box' })
+  _layoutWatch.observe(chipEl.closest('.chips') || chipEl.parentElement)
+}
+
+/** For the first half-second, re-check every frame (fonts, store tag, wrapping settling). */
+function settlePopover(chipEl) {
+  const until = performance.now() + 500
+  const step = () => {
+    if (_openChip !== chipEl || !chipEl.isConnected) return
+    placePopover(chipEl)
+    if (performance.now() < until) requestAnimationFrame(step)
+  }
+  requestAnimationFrame(step)
+}
+function stopLayoutWatch() {
+  _layoutWatch?.disconnect()
+  _layoutWatch = null
+  _openChip = null
+}
+watch(noteFor, (key) => { if (!key) stopLayoutWatch() })
+onBeforeUnmount(stopLayoutWatch)
+
 async function onChipTap(s, e) {
   // Tapping the item whose box just closed (by this same tap) only closes it
   if (_lastClosed.key === s.key && Date.now() - _lastClosed.at < 400) return
@@ -390,8 +420,13 @@ async function onChipTap(s, e) {
   if (!onList.value.has(s.key)) store.toggleNeeded(s.name)
   noteFor.value = s.key
   chipNoteDraft.value = store.getNote(s.name)
-  placePopover(chipEl)
+  // Measure only AFTER the page has updated: selecting adds the store tag, the
+  // item gets wider and can jump to the next row. Measuring before that put the
+  // box where the item used to be.
   await nextTick()
+  placePopover(chipEl)
+  watchLayout(chipEl)
+  settlePopover(chipEl)
   _el(chipNoteInput)?.focus()
 }
 
@@ -693,7 +728,7 @@ function shareWhatsApp() {
   padding: 0;
   font-size: 13.5px;
   font-family: var(--font-body);
-  transition: all 0.15s;
+  transition: background-color 0.15s, border-color 0.15s, color 0.15s;  /* size changes instantly */
 }
 .chip:hover { border-color: var(--sage-lt); }
 .chip.has-store { padding-right: 5px; }
