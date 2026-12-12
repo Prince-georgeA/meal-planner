@@ -1045,15 +1045,43 @@ export const useMealStore = defineStore('meal', () => {
   }
 
   /** Grouped by store (in Stores order), untagged last. */
+  // Each item's category comes from Running low (matched by name, so "Tomatoes"
+  // from a recipe lands with the "Tomato" button's category). Anything else → Other.
+  const _sectionOfKey = computed(() => Object.fromEntries(staples.value.map(st => [st.key, st.section || 'Other'])))
+
+  /** Split a store's items into categories, in your Running low order (Other last). */
+  function _bySection(items) {
+    const order = staplesBySection.value.map(g => g.section)
+    const map = new Map()
+    for (const it of items) {
+      const sec = _sectionOfKey.value[it.key] || 'Other'
+      if (!map.has(sec)) map.set(sec, [])
+      map.get(sec).push(it)
+    }
+    const rank = (name) => {
+      const i = order.indexOf(name)
+      if (i >= 0) return i
+      return name === 'Other' ? Infinity : order.length
+    }
+    return [...map.entries()]
+      .sort((a, b) => rank(a[0]) - rank(b[0]) || a[0].localeCompare(b[0]))
+      .map(([section, list]) => ({ section, items: list }))
+  }
+
+  /**
+   * Store → category → items (A–Z). Stores in the order set in Stores, untagged
+   * last. `showSections` is false when the only category would be "Other".
+   */
   const shoppingByStore = computed(() => {
     const groups = []
-    const byName = (a, b) => a.name.localeCompare(b.name)
-    for (const s of stores.value) {
-      const items = shoppingList.value.filter(i => i.storeId === s.id).sort(byName)
-      if (items.length) groups.push({ store: s, items })
+    const byName = (a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' })
+    const add = (store, items) => {
+      if (!items.length) return
+      const sections = _bySection(items.sort(byName))
+      groups.push({ store, items, sections, showSections: !(sections.length === 1 && sections[0].section === 'Other') })
     }
-    const untagged = shoppingList.value.filter(i => !i.storeId).sort(byName)
-    if (untagged.length) groups.push({ store: null, items: untagged })
+    for (const st of stores.value) add(st, shoppingList.value.filter(i => i.storeId === st.id))
+    add(null, shoppingList.value.filter(i => !i.storeId))
     return groups
   })
 
@@ -1127,9 +1155,12 @@ export const useMealStore = defineStore('meal', () => {
     msg += '\n'
     for (const g of shoppingByStore.value) {
       msg += g.store ? `*${g.store.emoji} ${g.store.name}*\n` : `*🛍️ Anywhere*\n`
-      for (const it of g.items) {
-        const from = it.from.length ? `  _(${it.from.join(', ')})_` : ''
-        msg += `  • ${it.name}${it.note ? ` — ${it.note}` : ''}${from}\n`
+      for (const sec of g.sections) {
+        if (g.showSections) msg += `  _${sec.section}_\n`
+        for (const it of sec.items) {
+          const from = it.from.length ? `  _(${it.from.join(', ')})_` : ''
+          msg += `${g.showSections ? '    ' : '  '}• ${it.name}${it.note ? ` — ${it.note}` : ''}${from}\n`
+        }
       }
       msg += '\n'
     }

@@ -83,8 +83,10 @@
           <button class="store-done" @click="store.markStoreBought(g.store?.id ?? null)">✓ All bought</button>
         </div>
 
+        <template v-for="sec in g.sections" :key="sec.section">
+        <p v-if="g.showSections" class="list-sec">{{ sec.section }}</p>
         <ul class="items">
-          <li v-for="it in g.items" :key="it.key" class="item">
+          <li v-for="it in sec.items" :key="it.key" class="item">
             <button class="bought-btn" @click="store.markBought(it.key)" :aria-label="`Mark ${it.name} bought`">
               <span class="bought-tick">✓</span>
             </button>
@@ -112,6 +114,7 @@
             />
           </li>
         </ul>
+        </template>
       </div>
 
       <!-- Recently bought -->
@@ -550,6 +553,15 @@ function shareWhatsApp() {
 .store-done:hover { background: var(--sage-bg); }
 
 .items { list-style: none; }
+/* Category heading inside a store */
+.list-sec {
+  margin: 10px 0 0 40px;            /* lines up with the item names */
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--brown-lt);
+}
 .item {
   display: flex;
   align-items: center;
