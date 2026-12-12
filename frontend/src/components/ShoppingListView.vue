@@ -83,7 +83,7 @@
           <button class="store-done" @click="store.markStoreBought(g.store?.id ?? null)">✓ All bought</button>
         </div>
 
-        <template v-for="sec in g.sections" :key="sec.section">
+        <div v-for="sec in g.sections" :key="sec.section" class="sec-block">
         <p v-if="g.showSections" class="list-sec">{{ sec.section }}</p>
         <ul class="items">
           <li v-for="it in sec.items" :key="it.key" class="item">
@@ -114,7 +114,7 @@
             />
           </li>
         </ul>
-        </template>
+        </div>
       </div>
 
       <!-- Recently bought -->
@@ -566,10 +566,10 @@ function shareWhatsApp() {
   display: flex;
   align-items: center;
   gap: 12px;
-  padding: 10px 2px;
-  border-bottom: 1px solid rgba(237,224,204,0.6);
+  padding: 8px 2px;               /* no line between items… */
 }
-.item:last-child { border-bottom: none; }
+/* …only between categories inside a store */
+.sec-block + .sec-block { border-top: 1px solid var(--parchment); margin-top: 6px; }
 
 .bought-btn {
   width: 28px; height: 28px;
@@ -582,8 +582,15 @@ function shareWhatsApp() {
   transition: all 0.15s;
 }
 .bought-tick { color: transparent; font-size: 14px; font-weight: 700; }
-.bought-btn:hover, .bought-btn:active { border-color: var(--sage); background: var(--sage-bg); }
-.bought-btn:hover .bought-tick, .bought-btn:active .bought-tick { color: var(--sage); }
+/* The ✓ preview shows while your finger is pressing, or on hover with a mouse.
+   (Phones keep "hover" on the spot last tapped, so the next item sliding into
+   that spot used to show a ✓ it didn't have.) */
+.bought-btn:active { border-color: var(--sage); background: var(--sage-bg); }
+.bought-btn:active .bought-tick { color: var(--sage); }
+@media (hover: hover) and (pointer: fine) {
+  .bought-btn:hover { border-color: var(--sage); background: var(--sage-bg); }
+  .bought-btn:hover .bought-tick { color: var(--sage); }
+}
 
 .item-main { flex: 1; min-width: 0; cursor: text; }
 .item-name { font-size: 15px; font-weight: 500; color: var(--charcoal); }
