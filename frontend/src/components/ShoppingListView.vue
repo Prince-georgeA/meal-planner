@@ -44,11 +44,25 @@
           </p>
           <p class="card-sub" v-else>Nothing to buy yet</p>
         </div>
-        <button
-          v-if="store.shoppingList.length"
-          class="btn btn-whatsapp"
-          @click="shareWhatsApp"
-        >📱 WhatsApp</button>
+        <div class="head-actions">
+          <!-- Refresh: changes from other phones normally appear on their own; this is the backup -->
+          <button
+            v-if="store.restockReady"
+            class="refresh-btn"
+            :class="{ spinning: store.refreshing }"
+            @click="refresh"
+            :title="liveTitle"
+            :aria-label="liveTitle"
+          >
+            <span class="refresh-icon" aria-hidden="true">↻</span>
+            <span class="live-dot" :class="store.liveStatus" aria-hidden="true"></span>
+          </button>
+          <button
+            v-if="store.shoppingList.length"
+            class="btn btn-whatsapp"
+            @click="shareWhatsApp"
+          >📱 WhatsApp</button>
+        </div>
       </div>
 
       <!-- Quick add (own component: typing doesn't redraw this whole page) -->
@@ -409,6 +423,18 @@ async function recheck() {
                   store.restockReady ? 'success' : 'error')
 }
 
+// ── Refresh / live status ──
+const liveTitle = computed(() => ({
+  live: 'Live: changes from other phones appear automatically. Tap to refresh now.',
+  connecting: 'Connecting for live updates… Tap to refresh now.',
+  polling: 'Live updates unavailable, checking every 15 seconds. Tap to refresh now.',
+  off: 'Tap to refresh',
+}[store.liveStatus] || 'Tap to refresh'))
+async function refresh() {
+  await store.manualRefresh()
+  store.showToast('Up to date', 'success')
+}
+
 function shareWhatsApp() {
   window.open(`https://wa.me/?text=${store.buildWhatsAppText()}`, '_blank', 'noopener')
 }
@@ -445,6 +471,31 @@ function shareWhatsApp() {
   line-height: 1.2;
 }
 .card-sub { font-size: 13px; color: var(--brown-lt); margin-top: 4px; }
+
+.head-actions { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+.refresh-btn {
+  position: relative;
+  width: 40px; height: 40px;
+  border-radius: 50%;
+  border: 1px solid var(--parchment-dark);
+  background: #fff;
+  color: var(--brown-mid);
+  cursor: pointer;
+  display: inline-flex; align-items: center; justify-content: center;
+  font-size: 20px; line-height: 1;
+}
+.refresh-btn:hover { border-color: var(--sage); color: var(--sage); }
+.refresh-icon { display: inline-block; }
+.refresh-btn.spinning .refresh-icon { animation: spin 0.8s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
+.live-dot {
+  position: absolute; top: 3px; right: 3px;
+  width: 9px; height: 9px; border-radius: 50%;
+  border: 2px solid #fff; background: #bbb;
+}
+.live-dot.live { background: #3cb371; }
+.live-dot.connecting { background: #e0b13a; }
+.live-dot.polling { background: #e0903a; }
 
 .btn-whatsapp {
   background: #25d366;
