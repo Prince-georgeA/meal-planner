@@ -14,7 +14,7 @@ import { getClient } from '../lib/supabase.js'
 const DATA_VERSION       = 3                          // 3 = restock list (Dec 2026)
 const BOUGHT_LOG_KEEP_MS = 7 * 24 * 60 * 60 * 1000   // keep "recently bought" for a week
 const RECENT_BOUGHT_MS   = 24 * 60 * 60 * 1000       // show it (with undo) for a day
-const REFRESH_MIN_MS     = 10 * 1000                 // reload when the app is reopened, at most every 10s
+const REFRESH_MIN_MS     = 4 * 1000                  // reload when the app is reopened, at most every 4s
 
 // Ingredients most kitchens always have — sink to the bottom of a meal's ingredients
 // and skipped by "tick all". Changeable in the app with the 🏠 button.
@@ -148,6 +148,7 @@ export const useMealStore = defineStore('meal', () => {
     try {
       const result = await fn()
       setSaved()
+      announceChange()
       return result
     } catch (err) {
       console.error('Supabase error:', err)
@@ -156,6 +157,10 @@ export const useMealStore = defineStore('meal', () => {
       throw err
     } finally {
       _pendingWrites--
+      if (_pendingWrites === 0 && _refreshAfterWrites) {
+        _refreshAfterWrites = false
+        scheduleRemoteRefresh()
+      }
     }
   }
 
@@ -169,7 +174,7 @@ export const useMealStore = defineStore('meal', () => {
   // ── Init: load all data from Supabase ──────────────────────────────────
   async function initFromServer({ quiet = false } = {}) {
     const client = getClient()
-    if (!client) { syncStatus.value = 'offline'; return }
+    if (!client) { syncStatus.value = 'offline'; stopLiveSync(); return }
     if (!quiet) syncStatus.value = 'saving'
     _lastLoadAt = Date.now()
     try {
@@ -268,6 +273,7 @@ export const useMealStore = defineStore('meal', () => {
       }
 
       loaded.value = true
+      startLiveSync()
       if (!quiet || syncStatus.value === 'offline') syncStatus.value = 'idle'
     } catch (err) {
       console.error('initFromServer failed:', err)
@@ -275,22 +281,116 @@ export const useMealStore = defineStore('meal', () => {
     }
   }
 
-  /**
-   * Reload when the app comes back to the screen (e.g. after switching apps),
-   * so a list being ticked off on another phone shows up. Skipped while this
-   * phone still has changes on their way to Supabase.
-   */
-  function refreshIfStale() {
+  // ── Live sync between phones ─────────────────────────────────────────────
+  // After every save, this phone sends a tiny "something changed" message over
+  // Supabase Realtime (Broadcast). Other phones with the app open hear it and
+  // reload within a second or so. No database setup is needed for this.
+  // Backups, in case the live connection isn't available:
+  //   • reload when the app comes back on screen (switching apps, unlocking, back online)
+  //   • while not live, check every 15 seconds when the app is on screen
+  //   • the ↻ button on the Shopping list
+  const LIVE_TOPIC = 'mealplanner-sync'
+  const POLL_MS = 15 * 1000
+  const liveStatus = ref('off')            // 'live' | 'connecting' | 'polling' | 'off'
+  const refreshing = ref(false)
+  const lastRefreshAt = ref(0)
+  const deviceId = newId('d')
+  let _channel = null
+  let _announceTimer = null
+  let _remoteTimer = null
+  let _pollTimer = null
+  let _refreshAfterWrites = false
+  let _loading = null
+
+  /** Reload everything from Supabase — once at a time, and never over this phone's unsaved changes. */
+  async function refreshNow() {
     if (!getClient() || !loaded.value) return
-    if (_pendingWrites > 0) return
+    if (_pendingWrites > 0) { _refreshAfterWrites = true; return }
+    if (_loading) { _refreshAfterWrites = true; return _loading }
+    refreshing.value = true
+    _loading = initFromServer({ quiet: true }).finally(() => {
+      _loading = null
+      refreshing.value = false
+      lastRefreshAt.value = Date.now()
+      if (_refreshAfterWrites && _pendingWrites === 0) { _refreshAfterWrites = false; scheduleRemoteRefresh() }
+    })
+    return _loading
+  }
+
+  /** The ↻ button. */
+  async function manualRefresh() {
+    await refreshNow()
+    if (_loading) await _loading
+  }
+
+  function scheduleRemoteRefresh() {
+    clearTimeout(_remoteTimer)
+    _remoteTimer = setTimeout(refreshNow, 400)   // several quick changes → one reload
+  }
+
+  /** Tell other phones something changed (bundled: many saves → one message). */
+  function announceChange() {
+    if (!_channel) return
+    clearTimeout(_announceTimer)
+    _announceTimer = setTimeout(() => {
+      _channel?.send({ type: 'broadcast', event: 'changed', payload: { by: deviceId, at: Date.now() } })
+        .catch(() => {})
+    }, 300)
+  }
+
+  function startLiveSync() {
+    const client = getClient()
+    if (!client || _channel) return
+    liveStatus.value = 'connecting'
+    _channel = client.channel(LIVE_TOPIC, { config: { broadcast: { self: false } } })
+    _channel
+      .on('broadcast', { event: 'changed' }, (msg) => {
+        if (msg?.payload?.by !== deviceId) scheduleRemoteRefresh()
+      })
+      .subscribe((status) => {
+        if (status === 'SUBSCRIBED') {
+          const wasDown = liveStatus.value === 'polling'
+          liveStatus.value = 'live'
+          stopPolling()
+          if (wasDown) scheduleRemoteRefresh()     // catch up on anything missed while offline
+        } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') {
+          if (_channel) { liveStatus.value = 'polling'; startPolling() }
+        }
+      })
+    startPolling()   // until the live connection is confirmed
+  }
+
+  function stopLiveSync() {
+    stopPolling()
+    if (_channel) { const ch = _channel; _channel = null; getClient()?.removeChannel(ch).catch(() => {}) }
+    liveStatus.value = 'off'
+  }
+
+  function startPolling() {
+    if (_pollTimer) return
+    _pollTimer = setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return
+      if (liveStatus.value !== 'live') refreshNow()
+    }, POLL_MS)
+  }
+
+  function stopPolling() {
+    clearInterval(_pollTimer)
+    _pollTimer = null
+  }
+
+  /** Reload when the app comes back on screen (at most every few seconds). */
+  function refreshIfStale() {
     if (Date.now() - _lastLoadAt < REFRESH_MIN_MS) return
-    initFromServer({ quiet: true })
+    refreshNow()
   }
   if (typeof document !== 'undefined') {
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState === 'visible') refreshIfStale()
     })
     window.addEventListener('focus', refreshIfStale)
+    window.addEventListener('pageshow', refreshIfStale)     // returning to a page Safari kept in memory
+    window.addEventListener('online', refreshIfStale)
   }
 
   async function loadRestock(client) {
@@ -1367,6 +1467,7 @@ export const useMealStore = defineStore('meal', () => {
 
     // Sync
     syncStatus, initFromServer, refreshIfStale,
+    liveStatus, refreshing, lastRefreshAt, manualRefresh,
 
     // Utils
     showToast,
