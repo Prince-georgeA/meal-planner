@@ -93,7 +93,7 @@
                 <span v-if="it.note" class="item-note">{{ it.note }}</span>
                 <span v-if="it.from.length" class="item-from">for {{ it.from.join(', ') }}</span>
               </div>
-              <!-- Tap an item: note + store (the store's heading already shows where it's from) -->
+              <!-- Tap an item: its note box -->
               <form v-if="editingKey === it.key" class="note-edit" @submit.prevent="closeEdit" @click.stop>
                 <input
                   class="form-input"
@@ -103,19 +103,15 @@
                   enterkeyhint="done"
                   @blur="saveDraft(it)"
                 />
-                <StorePill
-                  :model-value="it.storeId"
-                  :stores="store.stores"
-                  @update:model-value="id => changeStore(it, id)"
-                />
                 <button type="submit" class="btn btn-primary btn-xs">Done</button>
               </form>
             </div>
+            <!-- Store tag: tap to move the item to another store's group -->
             <StorePill
-              v-if="!g.store && editingKey !== it.key"
+              class="item-store"
               :model-value="it.storeId"
               :stores="store.stores"
-              @update:model-value="id => store.setStoreForName(it.name, id)"
+              @update:model-value="id => changeStore(it, id)"
             />
           </li>
         </ul>
@@ -414,9 +410,8 @@ function closeEdit() {
   editingKey.value = null
 }
 function changeStore(it, id) {
-  saveDraft(it)
+  if (editingKey.value === it.key) closeEdit()
   store.setStoreForName(it.name, id)
-  closeEdit()
 }
 // Tapping anywhere outside the open item (or its store menu) closes it
 function onOutsideTap(e) {
@@ -635,6 +630,8 @@ function shareWhatsApp() {
 .item-note { font-size: 13px; color: var(--terracotta); }
 .item-note::before { content: '· '; color: var(--brown-lt); }
 .item-from { font-size: 12px; color: var(--brown-lt); }
+.item-store { flex-shrink: 0; }
+.item-store :deep(.store-pill) { font-size: 12px; padding: 3px 9px; }   /* a little slimmer in the list */
 .note-edit { display: flex; align-items: center; gap: 6px; margin: 4px 0 6px; }
 .note-edit .form-input { flex: 1; min-width: 0; padding: 6px 10px; font-size: 13px; }
 
