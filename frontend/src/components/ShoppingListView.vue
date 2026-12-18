@@ -36,14 +36,11 @@
 
     <!-- ── Shopping list ── -->
     <section class="card">
-      <div class="card-head">
-        <div>
-          <h1 class="card-title">🛒 Shopping list</h1>
-          <p class="card-sub" v-if="store.shoppingList.length">
-            {{ store.shoppingList.length }} item{{ store.shoppingList.length !== 1 ? 's' : '' }} to buy · tap ○ when bought
-          </p>
-          <p class="card-sub" v-else>Nothing to buy yet</p>
-        </div>
+      <div class="card-head list-head">
+        <h1 class="list-count">
+          <template v-if="store.shoppingList.length">🛒 <strong>{{ store.shoppingList.length }}</strong> to buy</template>
+          <template v-else>🛒 Nothing to buy yet</template>
+        </h1>
         <div class="head-actions">
           <!-- Refresh: changes from other phones normally appear on their own; this is the backup -->
           <button
@@ -86,28 +83,36 @@
         <div v-for="sec in g.sections" :key="sec.section" class="sec-block">
         <p v-if="g.showSections" class="list-sec">{{ sec.section }}</p>
         <ul class="items">
-          <li v-for="it in sec.items" :key="it.key" class="item">
+          <li v-for="it in sec.items" :key="it.key" class="item" :class="{ editing: editingKey === it.key }">
             <button class="bought-btn" @click="store.markBought(it.key)" :aria-label="`Mark ${it.name} bought`">
               <span class="bought-tick">✓</span>
             </button>
-            <div class="item-main" @click="startNote(it)">
-              <div class="item-name">{{ it.name }}</div>
-              <div class="item-meta" v-if="it.from.length || it.note">
-                <span v-if="it.note" class="item-note">📝 {{ it.note }}</span>
+            <div class="item-main" @click="toggleEdit(it)">
+              <div class="item-line">
+                <span class="item-name">{{ it.name }}</span>
+                <span v-if="it.note" class="item-note">{{ it.note }}</span>
                 <span v-if="it.from.length" class="item-from">for {{ it.from.join(', ') }}</span>
               </div>
-              <form v-if="editingKey === it.key" class="note-edit" @submit.prevent="saveNote(it)" @click.stop>
+              <!-- Tap an item: note + store (the store's heading already shows where it's from) -->
+              <form v-if="editingKey === it.key" class="note-edit" @submit.prevent="closeEdit" @click.stop>
                 <input
                   class="form-input"
                   v-model="noteDraft"
-                  placeholder="Note, e.g. 2 packets / ripe ones"
+                  placeholder="Note, e.g. 2 packets"
                   ref="noteInput"
                   enterkeyhint="done"
-                  @blur="saveNote(it)"
+                  @blur="saveDraft(it)"
                 />
+                <StorePill
+                  :model-value="it.storeId"
+                  :stores="store.stores"
+                  @update:model-value="id => changeStore(it, id)"
+                />
+                <button type="submit" class="btn btn-primary btn-xs">Done</button>
               </form>
             </div>
             <StorePill
+              v-if="!g.store && editingKey !== it.key"
               :model-value="it.storeId"
               :stores="store.stores"
               @update:model-value="id => store.setStoreForName(it.name, id)"
@@ -294,7 +299,7 @@
 </template>
 
 <script setup>
-import { ref, reactive, computed, nextTick, watch, onMounted } from 'vue'
+import { ref, reactive, computed, nextTick, watch, onMounted, onBeforeUnmount } from 'vue'
 import { useMealStore } from '../stores/mealStore.js'
 import { loadStoredCredentials } from '../lib/supabase.js'
 import RESTOCK_SQL from '../lib/schema_restock.sql?raw'
@@ -386,20 +391,41 @@ function addStaple() {
   if (s) stapleName.value = ''
 }
 
-async function startNote(it) {
-  if (editingKey.value === it.key) return
+// ── Tap an item → note box + store picker under it ──
+let _editItem = null
+async function toggleEdit(it) {
+  if (editingKey.value === it.key) { closeEdit(); return }
+  closeEdit()
+  _editItem = it
   editingKey.value = it.key
   noteDraft.value = it.note || ''
   await nextTick()
   const el = Array.isArray(noteInput.value) ? noteInput.value[0] : noteInput.value
   el?.focus()
 }
-
-function saveNote(it) {
+/** Save the note (keeps the box open, so the store can still be changed). */
+function saveDraft(it) {
   if (editingKey.value !== it.key) return
-  store.setNote(it.name, noteDraft.value)
+  if ((noteDraft.value || '').trim() !== (it.note || '')) store.setNote(it.name, noteDraft.value)
+}
+function closeEdit() {
+  if (_editItem) saveDraft(_editItem)
+  _editItem = null
   editingKey.value = null
 }
+function changeStore(it, id) {
+  saveDraft(it)
+  store.setStoreForName(it.name, id)
+  closeEdit()
+}
+// Tapping anywhere outside the open item (or its store menu) closes it
+function onOutsideTap(e) {
+  if (!editingKey.value) return
+  if (e.target.closest?.('.item.editing, .store-popover-fixed')) return
+  closeEdit()
+}
+onMounted(() => document.addEventListener('pointerdown', onOutsideTap, true))
+onBeforeUnmount(() => document.removeEventListener('pointerdown', onOutsideTap, true))
 
 // ── One-time update helpers ──
 const copied = ref(false)
@@ -476,9 +502,12 @@ function shareWhatsApp() {
 .card-sub { font-size: 13px; color: var(--brown-lt); margin-top: 4px; }
 
 .head-actions { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+.list-head { align-items: center; margin-bottom: 10px; }
+.list-count { font-family: var(--font-body); font-size: 17px; font-weight: 500; color: var(--brown-mid); }
+.list-count strong { color: var(--charcoal); font-size: 19px; }
 .refresh-btn {
   position: relative;
-  width: 40px; height: 40px;
+  width: 36px; height: 36px;
   border-radius: 50%;
   border: 1px solid var(--parchment-dark);
   background: #fff;
@@ -505,6 +534,8 @@ function shareWhatsApp() {
   color: #fff;
   border: none;
   white-space: nowrap;
+  padding: 8px 14px;
+  font-size: 14px;
 }
 .btn-whatsapp:hover { background: #1ebe5a; }
 .btn-xs { padding: 4px 10px; font-size: 12px; }
@@ -523,12 +554,12 @@ function shareWhatsApp() {
 }
 
 /* ── Store groups ── */
-.store-group + .store-group { margin-top: 16px; }
+.store-group + .store-group { margin-top: 12px; }
 .store-head {
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 6px 2px;
+  padding: 3px 2px 5px;
   border-bottom: 1px solid var(--parchment);
 }
 .store-dot { width: 10px; height: 10px; border-radius: 50%; flex-shrink: 0; }
@@ -555,8 +586,8 @@ function shareWhatsApp() {
 .items { list-style: none; }
 /* Category heading inside a store */
 .list-sec {
-  margin: 10px 0 0 40px;            /* lines up with the item names */
-  font-size: 11px;
+  margin: 6px 0 0 32px;             /* lines up with the item names */
+  font-size: 10.5px;
   font-weight: 600;
   letter-spacing: 0.08em;
   text-transform: uppercase;
@@ -565,14 +596,17 @@ function shareWhatsApp() {
 .item {
   display: flex;
   align-items: center;
-  gap: 12px;
-  padding: 8px 2px;               /* no line between items… */
+  gap: 10px;
+  min-height: 38px;               /* compact, still an easy finger target */
+  padding: 2px 2px;
 }
 /* …only between categories inside a store */
-.sec-block + .sec-block { border-top: 1px solid var(--parchment); margin-top: 6px; }
+.sec-block + .sec-block { border-top: 1px solid var(--parchment); margin-top: 4px; }
 
 .bought-btn {
-  width: 28px; height: 28px;
+  position: relative;
+  z-index: 1;                     /* its tap area sits above the name and the next row */
+  width: 22px; height: 22px;
   border-radius: 50%;
   border: 2px solid var(--parchment-dark);
   background: #fff;
@@ -581,7 +615,10 @@ function shareWhatsApp() {
   display: flex; align-items: center; justify-content: center;
   transition: all 0.15s;
 }
-.bought-tick { color: transparent; font-size: 14px; font-weight: 700; }
+.bought-btn::before {             /* bigger invisible tap area than the circle */
+  content: ''; position: absolute; inset: -11px;      /* 22px circle → 40px tap area */
+}
+.bought-tick { color: transparent; font-size: 12px; font-weight: 700; }
 /* The ✓ preview shows while your finger is pressing, or on hover with a mouse.
    (Phones keep "hover" on the spot last tapped, so the next item sliding into
    that spot used to show a ✓ it didn't have.) */
@@ -593,12 +630,13 @@ function shareWhatsApp() {
 }
 
 .item-main { flex: 1; min-width: 0; cursor: text; }
+.item-line { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 8px; }
 .item-name { font-size: 15px; font-weight: 500; color: var(--charcoal); }
-.item-meta { display: flex; flex-wrap: wrap; gap: 2px 10px; margin-top: 2px; }
-.item-note { font-size: 12px; color: var(--terracotta); }
+.item-note { font-size: 13px; color: var(--terracotta); }
+.item-note::before { content: '· '; color: var(--brown-lt); }
 .item-from { font-size: 12px; color: var(--brown-lt); }
-.note-edit { margin-top: 6px; }
-.note-edit .form-input { padding: 6px 10px; font-size: 13px; }
+.note-edit { display: flex; align-items: center; gap: 6px; margin: 4px 0 6px; }
+.note-edit .form-input { flex: 1; min-width: 0; padding: 6px 10px; font-size: 13px; }
 
 .recent { margin-top: 16px; font-size: 13px; color: var(--brown-mid); }
 .recent summary { cursor: pointer; padding: 6px 0; }

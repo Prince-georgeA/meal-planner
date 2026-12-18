@@ -134,7 +134,7 @@ function onBlur() {
 </script>
 
 <style scoped>
-.quick-add { display: flex; gap: 8px; margin-bottom: 14px; }
+.quick-add { display: flex; gap: 8px; margin-bottom: 10px; }
 .qa-field { position: relative; flex: 1; min-width: 0; }
 .qa-field .form-input { width: 100%; }
 
