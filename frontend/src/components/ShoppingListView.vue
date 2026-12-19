@@ -113,6 +113,13 @@
               :stores="store.stores"
               @update:model-value="id => changeStore(it, id)"
             />
+            <!-- Not in Running low yet (and has a store): ＋ picks a category and adds it there -->
+            <CategoryAdd
+              v-if="it.storeId && !stapleKeys.has(it.key)"
+              :item-name="it.name"
+              :sections="sectionNames"
+              @pick="sec => addToRunningLow(it, sec)"
+            />
           </li>
         </ul>
         </div>
@@ -301,6 +308,7 @@ import { loadStoredCredentials } from '../lib/supabase.js'
 import RESTOCK_SQL from '../lib/schema_restock.sql?raw'
 import StorePill from './StorePill.vue'
 import QuickAdd from './QuickAdd.vue'
+import CategoryAdd from './CategoryAdd.vue'
 
 const store = useMealStore()
 
@@ -409,6 +417,15 @@ function closeEdit() {
   _editItem = null
   editingKey.value = null
 }
+// ── Add a shopping list item to Running low ──
+const stapleKeys = computed(() => new Set(store.staples.map(s => s.key)))
+const sectionNames = computed(() => store.staplesBySection.map(g => g.section))
+function addToRunningLow(it, section) {
+  if (store.addStaple(it.name, section)) {
+    store.showToast(`${it.name} added to Running low · ${section}`, 'success')
+  }
+}
+
 function changeStore(it, id) {
   if (editingKey.value === it.key) closeEdit()
   store.setStoreForName(it.name, id)
